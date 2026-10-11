@@ -212,6 +212,81 @@ class CaregiverDashboardTests(unittest.TestCase):
         self.assertEqual(res_logs.status_code, 200)
         self.assertTrue(len(res_logs.json()["logs"]) >= 1)
 
+    def test_05b_caregiver_web_dashboard_medication_payload(self):
+        """Tests the exact JSON payload sent by caregiver-dashboard/index.html saveMedication()."""
+        res_login = self.client.post("/api/caregiver/login", json={
+            "email": "sarah.nurse@eldercare.test",
+            "password": "Password123!",
+        })
+        headers = {"Authorization": f"Bearer {res_login.json()['access_token']}"}
+
+        # Payload sent by web dashboard: { name, dosage, times, diet }
+        dashboard_payload = {
+            "name": "Paracetamol",
+            "dosage": "500 mg",
+            "times": ["08:00 AM", "08:00 PM"],
+            "diet": "After food",
+        }
+        res_add = self.client.post(
+            f"/api/caregiver/elders/{self.elder_id}/medications",
+            json=dashboard_payload,
+            headers=headers,
+        )
+        self.assertEqual(res_add.status_code, 201)
+        data = res_add.json()
+        self.assertTrue(data["ok"])
+        med = data["medication"]
+        self.assertEqual(med["name"], "Paracetamol")
+        self.assertEqual(med["dosage"], "500 mg")
+        self.assertEqual(med["instructions"], "After food")
+        self.assertEqual(len(med["schedules"]), 2)
+        self.assertEqual(med["schedules"][0]["time_of_day"], "08:00 AM")
+        self.assertEqual(med["schedules"][0]["meal_relation"], "After food")
+        self.assertEqual(med["schedules"][1]["time_of_day"], "08:00 PM")
+
+    def test_05c_edit_and_delete_medication(self):
+        """Tests editing and deleting an existing medication via Caregiver Dashboard API."""
+        res_login = self.client.post("/api/caregiver/login", json={
+            "email": "sarah.nurse@eldercare.test",
+            "password": "Password123!",
+        })
+        headers = {"Authorization": f"Bearer {res_login.json()['access_token']}"}
+
+        # 1. Add medication
+        res_add = self.client.post(f"/api/caregiver/elders/{self.elder_id}/medications", json={
+            "name": "Atorvastatin",
+            "dosage": "10 mg",
+            "times": ["21:00"],
+            "diet": "Before bed",
+        }, headers=headers)
+        self.assertEqual(res_add.status_code, 201)
+        med_id = res_add.json()["medication"]["id"]
+
+        # 2. Update medication (Edit dosage and times)
+        res_update = self.client.put(f"/api/caregiver/elders/{self.elder_id}/medications/{med_id}", json={
+            "name": "Atorvastatin Calcium",
+            "dosage": "20 mg",
+            "times": ["21:30"],
+            "diet": "After food",
+        }, headers=headers)
+        self.assertEqual(res_update.status_code, 200)
+        updated_med = res_update.json()["medication"]
+        self.assertEqual(updated_med["name"], "Atorvastatin Calcium")
+        self.assertEqual(updated_med["dosage"], "20 mg")
+        self.assertEqual(updated_med["instructions"], "After food")
+        self.assertEqual(updated_med["schedules"][0]["time_of_day"], "21:30")
+
+        # 3. Delete medication
+        res_del = self.client.delete(f"/api/caregiver/elders/{self.elder_id}/medications/{med_id}", headers=headers)
+        self.assertEqual(res_del.status_code, 200)
+        self.assertTrue(res_del.json()["ok"])
+
+        # 4. Verify no longer in active medications list
+        res_list = self.client.get(f"/api/caregiver/elders/{self.elder_id}/medications", headers=headers)
+        self.assertEqual(res_list.status_code, 200)
+        meds = res_list.json()["medications"]
+        self.assertFalse(any(m["id"] == med_id for m in meds))
+
     def test_06_reminders_crud_and_toggle(self):
         res_login = self.client.post("/api/caregiver/login", json={
             "email": "sarah.nurse@eldercare.test",
@@ -233,6 +308,17 @@ class CaregiverDashboardTests(unittest.TestCase):
         res_toggle = self.client.patch(f"/api/caregiver/elders/{self.elder_id}/reminders/{rem_id}/toggle", headers=headers)
         self.assertEqual(res_toggle.status_code, 200)
         self.assertTrue(res_toggle.json()["reminder"]["done"])
+
+        # Delete reminder
+        res_del = self.client.delete(f"/api/caregiver/elders/{self.elder_id}/reminders/{rem_id}", headers=headers)
+        self.assertEqual(res_del.status_code, 200)
+        self.assertTrue(res_del.json()["ok"])
+
+        # Verify no longer present
+        res_get = self.client.get(f"/api/caregiver/elders/{self.elder_id}/reminders", headers=headers)
+        self.assertEqual(res_get.status_code, 200)
+        rems = res_get.json()["reminders"]
+        self.assertFalse(any(r["id"] == rem_id for r in rems))
 
     def test_07_health_diary(self):
         res_login = self.client.post("/api/caregiver/login", json={

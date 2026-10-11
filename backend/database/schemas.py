@@ -13,7 +13,7 @@ Covers:
 from datetime import datetime, timezone
 from enum import Enum
 from typing import Optional, List, Dict, Any
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, field_validator
 
 
 # ==============================================================================
@@ -139,6 +139,13 @@ class Medicine(BaseModel):
     prescribed_by: Optional[str] = None
     created_at: str = Field(default_factory=lambda: datetime.now(timezone.utc).isoformat())
     updated_at: str = Field(default_factory=lambda: datetime.now(timezone.utc).isoformat())
+
+    @field_validator("schedules", mode="before")
+    @classmethod
+    def ensure_schedules_list(cls, v):
+        if v is None:
+            return []
+        return v
 
 
 class MedicationLog(BaseModel):
@@ -275,6 +282,17 @@ class CaregiverMedicationCreate(BaseModel):
     schedules: Optional[List[MedicationDosageSchedule]] = None
     instructions: Optional[str] = None
     prescribed_by: Optional[str] = None
+
+
+class CaregiverMedicationUpdate(BaseModel):
+    name: Optional[str] = None
+    dosage: Optional[str] = None
+    times: Optional[List[str]] = None
+    diet: Optional[str] = None
+    schedules: Optional[List[MedicationDosageSchedule]] = None
+    instructions: Optional[str] = None
+    prescribed_by: Optional[str] = None
+    is_active: Optional[bool] = None
 
 
 class CaregiverMedicationLogCreate(BaseModel):

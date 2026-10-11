@@ -9,6 +9,7 @@ Exposes endpoints for:
 - POST /api/sync (Offline queue synchronization)
 """
 
+from datetime import datetime, timezone
 from fastapi import APIRouter, HTTPException, Depends, status
 from typing import Optional, List
 
@@ -21,6 +22,8 @@ from database.schemas import (
     SyncBatchRequest,
     SyncBatchResponse,
     ChatMessageRecord,
+    Medicine,
+    MedicationLog,
 )
 from database.mongodb import get_central_db
 from .security import (
@@ -236,4 +239,170 @@ async def get_elder_chat_history(
 
     db = get_central_db()
     return db.get_chat_history(elder_id=elder_id, limit=limit)
+
+
+@router.get(
+    "/elders/{elder_id}/medications",
+    summary="Get active medication schedule for authorized elder",
+    description="Fetches prescribed medication schedules for the elder.",
+)
+async def get_elder_medications(
+    elder_id: str,
+    current_elder_id: str = Depends(get_current_elder_id),
+):
+    if current_elder_id != elder_id:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Access forbidden: cannot view another elder's medication schedule.",
+        )
+    db = get_central_db()
+    meds = db.get_medicines(elder_id)
+    return {"elder_id": elder_id, "medications": [m.model_dump() for m in meds]}
+
+
+@router.post(
+    "/elders/{elder_id}/medications",
+    summary="Register medication schedule for authorized elder",
+    description="Saves a prescribed medication schedule from an authorized source.",
+)
+async def add_elder_medication(
+    elder_id: str,
+    payload: dict,
+    current_elder_id: str = Depends(get_current_elder_id),
+):
+    if current_elder_id != elder_id:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Access forbidden: cannot modify another elder's medication schedule.",
+        )
+    db = get_central_db()
+    med_id = payload.get("id") or f"med_{elder_id}_{int(datetime.now(timezone.utc).timestamp()*1000)}"
+    med = Medicine(
+        id=med_id,
+        elder_id=elder_id,
+        name=payload["name"],
+        dosage=payload["dosage"],
+        schedules=payload.get("schedules", []),
+        instructions=payload.get("instructions"),
+        is_active=payload.get("is_active", True),
+        prescribed_by=payload.get("prescribed_by", "Authorized Care Provider"),
+    )
+    db.save_medicine(med)
+    return {"ok": True, "message": "Medication schedule saved.", "medication": med.model_dump()}
+
+
+@router.put(
+    "/elders/{elder_id}/medications/{med_id}",
+    summary="Update medication schedule for authorized elder",
+)
+async def update_elder_medication(
+    elder_id: str,
+    med_id: str,
+    payload: dict,
+    current_elder_id: str = Depends(get_current_elder_id),
+):
+    if current_elder_id != elder_id:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Access forbidden: cannot modify another elder's medication schedule.",
+        )
+    db = get_central_db()
+    existing = db.get_medicine(med_id, elder_id)
+    if not existing:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail=f"Medication with id '{med_id}' not found.",
+        )
+    now_iso = datetime.now(timezone.utc).isoformat()
+    updated = Medicine(
+        id=med_id,
+        elder_id=elder_id,
+        name=payload.get("name", existing.name),
+        dosage=payload.get("dosage", existing.dosage),
+        schedules=payload.get("schedules") or existing.schedules,
+        instructions=payload.get("instructions", existing.instructions),
+        is_active=payload.get("is_active", existing.is_active),
+        prescribed_by=payload.get("prescribed_by", existing.prescribed_by),
+        created_at=existing.created_at,
+        updated_at=now_iso,
+    )
+    db.save_medicine(updated)
+    return {"ok": True, "message": "Medication updated.", "medication": updated.model_dump()}
+
+
+@router.delete(
+    "/elders/{elder_id}/medications/{med_id}",
+    summary="Delete medication schedule for authorized elder",
+)
+async def delete_elder_medication(
+    elder_id: str,
+    med_id: str,
+    current_elder_id: str = Depends(get_current_elder_id),
+):
+    if current_elder_id != elder_id:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Access forbidden: cannot delete another elder's medication schedule.",
+        )
+    db = get_central_db()
+    deleted = db.delete_medicine(med_id, elder_id)
+    if not deleted:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail=f"Medication with id '{med_id}' not found.",
+        )
+    return {"ok": True, "message": "Medication deleted.", "medication_id": med_id}
+
+
+@router.get(
+    "/elders/{elder_id}/medication-logs",
+    summary="Get medication adherence logs for authorized elder",
+    description="Retrieves recorded responses (taken, snoozed, skipped) for the elder.",
+)
+async def get_elder_medication_logs(
+    elder_id: str,
+    limit: int = 50,
+    current_elder_id: str = Depends(get_current_elder_id),
+):
+    if current_elder_id != elder_id:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Access forbidden: cannot access another elder's medication logs.",
+        )
+    db = get_central_db()
+    logs = db.get_medication_logs(elder_id, limit=limit)
+    return {"elder_id": elder_id, "logs": [l.model_dump() for l in logs]}
+
+
+@router.post(
+    "/elders/{elder_id}/medication-logs",
+    summary="Record medication adherence response for authorized elder",
+    description="Saves elder response (taken, remind later/snoozed, not taken/skipped) for a scheduled dose.",
+)
+async def log_elder_medication_response(
+    elder_id: str,
+    payload: dict,
+    current_elder_id: str = Depends(get_current_elder_id),
+):
+    if current_elder_id != elder_id:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Access forbidden: cannot record medication log for another elder.",
+        )
+    db = get_central_db()
+    now_iso = datetime.now(timezone.utc).isoformat()
+    log_id = payload.get("id") or f"log_{elder_id}_{int(datetime.now(timezone.utc).timestamp()*1000)}"
+    record = MedicationLog(
+        id=log_id,
+        elder_id=elder_id,
+        medicine_id=payload.get("medicine_id", "unknown"),
+        medicine_name=payload.get("medicine_name", "Medicine"),
+        scheduled_time=payload.get("scheduled_time", now_iso),
+        taken_status=payload.get("taken_status", "taken"),
+        taken_at=payload.get("taken_at", now_iso),
+        notes=payload.get("notes"),
+        timestamp=payload.get("timestamp", now_iso),
+    )
+    db.save_medication_log(record)
+    return {"ok": True, "message": "Medication adherence response recorded.", "log": record.model_dump()}
 

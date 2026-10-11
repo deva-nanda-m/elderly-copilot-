@@ -113,8 +113,90 @@ class LocalStorageService {
           CREATE INDEX IF NOT EXISTS idx_sync_queue_elder_status 
           ON sync_queue(elder_id, status);
         ''');
+
+        // Medications table for offline proactive reminders
+        await db.execute('''
+          CREATE TABLE IF NOT EXISTS medications (
+            id TEXT PRIMARY KEY,
+            elder_id TEXT NOT NULL,
+            name TEXT NOT NULL,
+            dosage TEXT NOT NULL,
+            schedules_json TEXT NOT NULL,
+            instructions TEXT,
+            is_active INTEGER NOT NULL DEFAULT 1,
+            prescribed_by TEXT,
+            created_at TEXT NOT NULL,
+            updated_at TEXT NOT NULL
+          );
+        ''');
+
+        await db.execute('''
+          CREATE INDEX IF NOT EXISTS idx_medications_elder_active 
+          ON medications(elder_id, is_active);
+        ''');
+
+        // Medication adherence logs table
+        await db.execute('''
+          CREATE TABLE IF NOT EXISTS medication_logs (
+            id TEXT PRIMARY KEY,
+            elder_id TEXT NOT NULL,
+            medicine_id TEXT NOT NULL,
+            medicine_name TEXT NOT NULL,
+            scheduled_time TEXT NOT NULL,
+            taken_status TEXT NOT NULL,
+            taken_at TEXT,
+            notes TEXT,
+            timestamp TEXT NOT NULL,
+            sync_status TEXT NOT NULL DEFAULT 'pending'
+          );
+        ''');
+
+        await db.execute('''
+          CREATE INDEX IF NOT EXISTS idx_medication_logs_elder_time 
+          ON medication_logs(elder_id, scheduled_time);
+        ''');
       },
     );
+
+    // Ensure all tables exist if database was previously created on version 1
+    if (!kIsWeb) {
+      await _database!.execute('''
+        CREATE TABLE IF NOT EXISTS medications (
+          id TEXT PRIMARY KEY,
+          elder_id TEXT NOT NULL,
+          name TEXT NOT NULL,
+          dosage TEXT NOT NULL,
+          schedules_json TEXT NOT NULL,
+          instructions TEXT,
+          is_active INTEGER NOT NULL DEFAULT 1,
+          prescribed_by TEXT,
+          created_at TEXT NOT NULL,
+          updated_at TEXT NOT NULL
+        );
+      ''');
+      await _database!.execute('''
+        CREATE INDEX IF NOT EXISTS idx_medications_elder_active 
+        ON medications(elder_id, is_active);
+      ''');
+      await _database!.execute('''
+        CREATE TABLE IF NOT EXISTS medication_logs (
+          id TEXT PRIMARY KEY,
+          elder_id TEXT NOT NULL,
+          medicine_id TEXT NOT NULL,
+          medicine_name TEXT NOT NULL,
+          scheduled_time TEXT NOT NULL,
+          taken_status TEXT NOT NULL,
+          taken_at TEXT,
+          notes TEXT,
+          timestamp TEXT NOT NULL,
+          sync_status TEXT NOT NULL DEFAULT 'pending'
+        );
+      ''');
+      await _database!.execute('''
+        CREATE INDEX IF NOT EXISTS idx_medication_logs_elder_time 
+        ON medication_logs(elder_id, scheduled_time);
+      ''');
+    }
 
     return _database!;
   }
@@ -183,6 +265,12 @@ class LocalStorageService {
       'caregiver_linking_code': caregiverCode ?? '',
       'preferred_language': language ?? 'ml',
     };
+  }
+
+  /// Convenience getter for active authentication bearer token
+  static Future<String?> getAuthToken() async {
+    final session = await getActiveSession();
+    return session?['token'];
   }
 
   /// Clears active session on logout
@@ -514,10 +602,16 @@ class LocalStorageService {
           final idStr = opId.toString();
           // Remove operation from queue
           await db.delete('sync_queue', where: 'operation_id = ?', whereArgs: [idStr]);
-          // Mark associated chat message as synced
+          // Mark associated chat message or medication log as synced
           final entityId = idStr.startsWith('op_') ? idStr.substring(3) : idStr;
           await db.update(
             'chat_messages',
+            {'sync_status': 'synced'},
+            where: 'id = ?',
+            whereArgs: [entityId],
+          );
+          await db.update(
+            'medication_logs',
             {'sync_status': 'synced'},
             where: 'id = ?',
             whereArgs: [entityId],
@@ -665,15 +759,321 @@ class LocalStorageService {
     return getChatHistory(elderId: elderId, limit: 60);
   }
 
+  // ---------------------------------------------------------------------------
+  // MEDICATIONS PERSISTENCE & ADHERENCE LOGS (SQLITE)
+  // ---------------------------------------------------------------------------
+
+  /// Persists authorized medication schedules to local SQLite and cache
+  static Future<void> saveMedications(
+    String elderId,
+    List<Map<String, dynamic>> medicines,
+  ) async {
+    // 1. SharedPreferences backup for web / offline redundancy
+    try {
+      final prefs = await SharedPreferences.getInstance();
+      await prefs.setString(
+        '$_keyOfflineMedsPrefix$elderId',
+        jsonEncode(medicines),
+      );
+    } catch (_) {}
+
+    if (kIsWeb) return;
+
+    // 2. SQLite storage
+    try {
+      final db = await getDatabase();
+      final batch = db.batch();
+      for (final m in medicines) {
+        final schedulesJson = m['schedules'] is String
+            ? m['schedules']
+            : jsonEncode(m['schedules'] ?? []);
+        batch.insert(
+          'medications',
+          {
+            'id': m['id'] ?? 'med_${elderId}_${DateTime.now().millisecondsSinceEpoch}',
+            'elder_id': elderId,
+            'name': m['name'] ?? '',
+            'dosage': m['dosage'] ?? '',
+            'schedules_json': schedulesJson,
+            'instructions': m['instructions'],
+            'is_active': (m['is_active'] == false || m['is_active'] == 0) ? 0 : 1,
+            'prescribed_by': m['prescribed_by'] ?? 'Authorized Care Provider',
+            'created_at': m['created_at'] ?? DateTime.now().toUtc().toIso8601String(),
+            'updated_at': m['updated_at'] ?? DateTime.now().toUtc().toIso8601String(),
+          },
+          conflictAlgorithm: sqflite.ConflictAlgorithm.replace,
+        );
+      }
+      await batch.commit(noResult: true);
+    } catch (e) {
+      debugPrint('SQLite saveMedications fallback: $e');
+    }
+  }
+
+  /// Retrieves active authorized medications for an elder
+  static Future<List<Map<String, dynamic>>> getMedications(String elderId) async {
+    if (kIsWeb) {
+      return getLocalMedicines(elderId);
+    }
+
+    try {
+      final db = await getDatabase();
+      final rows = await db.query(
+        'medications',
+        where: 'elder_id = ? AND is_active = 1',
+        whereArgs: [elderId],
+        orderBy: 'created_at ASC',
+      );
+
+      if (rows.isNotEmpty) {
+        return rows.map((r) {
+          final map = Map<String, dynamic>.from(r);
+          try {
+            map['schedules'] = jsonDecode(r['schedules_json'] as String);
+          } catch (_) {
+            map['schedules'] = [];
+          }
+          map['is_active'] = r['is_active'] == 1;
+          return map;
+        }).toList();
+      }
+    } catch (e) {
+      debugPrint('SQLite getMedications fallback: $e');
+    }
+
+    return getLocalMedicines(elderId);
+  }
+
+  /// Saves or updates a single medication
+  static Future<void> saveSingleMedication(Map<String, dynamic> med) async {
+    final elderId = med['elder_id']?.toString() ?? 'elder_default';
+    final existing = await getMedications(elderId);
+    final index = existing.indexWhere((m) => m['id'] == med['id']);
+    if (index != -1) {
+      existing[index] = med;
+    } else {
+      existing.add(med);
+    }
+    await saveMedications(elderId, existing);
+  }
+
+  /// Deactivates or removes a medication
+  static Future<void> deleteMedication(String elderId, String medId) async {
+    if (!kIsWeb) {
+      try {
+        final db = await getDatabase();
+        await db.update(
+          'medications',
+          {'is_active': 0, 'updated_at': DateTime.now().toUtc().toIso8601String()},
+          where: 'id = ? AND elder_id = ?',
+          whereArgs: [medId, elderId],
+        );
+      } catch (e) {
+        debugPrint('deleteMedication SQLite error: $e');
+      }
+    }
+
+    final existing = await getLocalMedicines(elderId);
+    existing.removeWhere((m) => m['id'] == medId);
+    final prefs = await SharedPreferences.getInstance();
+    await prefs.setString('$_keyOfflineMedsPrefix$elderId', jsonEncode(existing));
+  }
+
+  /// Saves a medication adherence response (Taken, Remind Later, Not Taken) to SQLite
+  /// and queues an idempotent sync operation for backend synchronization.
+  static Future<void> saveMedicationLog({
+    String? id,
+    required String elderId,
+    required String medicineId,
+    required String medicineName,
+    required String scheduledTime,
+    required String takenStatus, // 'taken', 'snoozed', 'skipped'
+    String? takenAt,
+    String? notes,
+    DateTime? timestamp,
+    String syncStatus = 'pending',
+  }) async {
+    final now = timestamp ?? DateTime.now();
+    final logId = id ?? 'log_${elderId}_${now.millisecondsSinceEpoch}';
+    final isoNow = now.toUtc().toIso8601String();
+    final takenAtStr = takenAt ?? isoNow;
+
+    if (!kIsWeb) {
+      try {
+        final db = await getDatabase();
+        await db.insert(
+          'medication_logs',
+          {
+            'id': logId,
+            'elder_id': elderId,
+            'medicine_id': medicineId,
+            'medicine_name': medicineName,
+            'scheduled_time': scheduledTime,
+            'taken_status': takenStatus,
+            'taken_at': takenAtStr,
+            'notes': notes,
+            'timestamp': isoNow,
+            'sync_status': syncStatus,
+          },
+          conflictAlgorithm: sqflite.ConflictAlgorithm.replace,
+        );
+
+        if (syncStatus == 'pending') {
+          final opId = 'op_$logId';
+          await db.insert(
+            'sync_queue',
+            {
+              'operation_id': opId,
+              'elder_id': elderId,
+              'action': 'log_medication',
+              'entity_id': logId,
+              'data_json': jsonEncode({
+                'medicine_id': medicineId,
+                'medicine_name': medicineName,
+                'scheduled_time': scheduledTime,
+                'taken_status': takenStatus,
+                'taken_at': takenAtStr,
+                'notes': notes,
+                'timestamp': isoNow,
+              }),
+              'client_timestamp': isoNow,
+              'retry_count': 0,
+              'status': 'pending',
+            },
+            conflictAlgorithm: sqflite.ConflictAlgorithm.replace,
+          );
+        }
+        return;
+      } catch (e) {
+        debugPrint('SQLite saveMedicationLog error: $e');
+      }
+    }
+
+    // SharedPreferences Fallback
+    try {
+      final prefs = await SharedPreferences.getInstance();
+      final key = 'offline_med_logs_$elderId';
+      final raw = prefs.getString(key);
+      List<dynamic> logs = [];
+      if (raw != null && raw.isNotEmpty) {
+        try {
+          logs = jsonDecode(raw);
+        } catch (_) {}
+      }
+      logs.add({
+        'id': logId,
+        'elder_id': elderId,
+        'medicine_id': medicineId,
+        'medicine_name': medicineName,
+        'scheduled_time': scheduledTime,
+        'taken_status': takenStatus,
+        'taken_at': takenAtStr,
+        'notes': notes,
+        'timestamp': isoNow,
+        'sync_status': syncStatus,
+      });
+      await prefs.setString(key, jsonEncode(logs));
+
+      if (syncStatus == 'pending') {
+        await queueSyncOperation({
+          'operation_id': 'op_$logId',
+          'elder_id': elderId,
+          'action': 'log_medication',
+          'entity_id': logId,
+          'data': {
+            'medicine_id': medicineId,
+            'medicine_name': medicineName,
+            'scheduled_time': scheduledTime,
+            'taken_status': takenStatus,
+            'taken_at': takenAtStr,
+            'notes': notes,
+            'timestamp': isoNow,
+          },
+          'client_timestamp': isoNow,
+        });
+      }
+    } catch (_) {}
+  }
+
+  /// Retrieves recorded medication adherence logs for an elder
+  static Future<List<Map<String, dynamic>>> getMedicationLogs(
+    String elderId, {
+    int limit = 50,
+  }) async {
+    if (!kIsWeb) {
+      try {
+        final db = await getDatabase();
+        final rows = await db.query(
+          'medication_logs',
+          where: 'elder_id = ?',
+          whereArgs: [elderId],
+          orderBy: 'timestamp DESC',
+          limit: limit,
+        );
+        return rows.map((r) => Map<String, dynamic>.from(r)).toList();
+      } catch (e) {
+        debugPrint('SQLite getMedicationLogs fallback: $e');
+      }
+    }
+
+    try {
+      final prefs = await SharedPreferences.getInstance();
+      final raw = prefs.getString('offline_med_logs_$elderId');
+      if (raw == null || raw.isEmpty) return [];
+      final List<dynamic> list = jsonDecode(raw);
+      return list.map((e) => Map<String, dynamic>.from(e)).toList().reversed.take(limit).toList();
+    } catch (_) {
+      return [];
+    }
+  }
+
+  /// Marks a specific medication log as synced
+  static Future<void> markMedicationLogSynced(String logId) async {
+    if (!kIsWeb) {
+      try {
+        final db = await getDatabase();
+        await db.update(
+          'medication_logs',
+          {'sync_status': 'synced'},
+          where: 'id = ?',
+          whereArgs: [logId],
+        );
+        await db.delete(
+          'sync_queue',
+          where: 'entity_id = ? OR operation_id = ?',
+          whereArgs: [logId, 'op_$logId'],
+        );
+        return;
+      } catch (_) {}
+    }
+
+    try {
+      final prefs = await SharedPreferences.getInstance();
+      final keys = prefs.getKeys().where((k) => k.startsWith('offline_med_logs_'));
+      for (final k in keys) {
+        final raw = prefs.getString(k);
+        if (raw != null) {
+          final List<dynamic> list = jsonDecode(raw);
+          for (final item in list) {
+            if (item['id'] == logId) {
+              item['sync_status'] = 'synced';
+            }
+          }
+          await prefs.setString(k, jsonEncode(list));
+        }
+      }
+    } catch (_) {}
+  }
+
+  // ---------------------------------------------------------------------------
+  // BACKWARDS COMPATIBILITY & MEDICINES CACHE
+  // ---------------------------------------------------------------------------
+
   static Future<void> saveLocalMedicines(
     String elderId,
     List<Map<String, dynamic>> medicines,
   ) async {
-    final prefs = await SharedPreferences.getInstance();
-    await prefs.setString(
-      '$_keyOfflineMedsPrefix$elderId',
-      jsonEncode(medicines),
-    );
+    await saveMedications(elderId, medicines);
   }
 
   static Future<List<Map<String, dynamic>>> getLocalMedicines(
@@ -720,3 +1120,4 @@ class LocalStorageService {
     await prefs.setString(_keySyncQueue, jsonEncode(remaining));
   }
 }
+

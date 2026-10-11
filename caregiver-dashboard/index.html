@@ -595,6 +595,27 @@
   </div>
 </div>
 
+<!-- 2b. Edit Medication Modal -->
+<div class="overlay" id="editMedOverlay">
+  <div class="modal">
+    <h3>Edit Medication</h3>
+    <input type="hidden" id="editMedIdInput">
+    <div class="field"><label>Medication name</label><input id="editMedNameInput" placeholder="e.g. Metformin"></div>
+    <div class="field"><label>Dosage</label><input id="editMedDoseInput" placeholder="e.g. 500 mg Oral Tablet"></div>
+    <div class="field"><label>Times per day (comma separated)</label><input id="editMedTimesInput" placeholder="e.g. 08:00, 20:00"></div>
+    <div class="field"><label>Dietary instruction</label>
+      <select id="editMedDietInput"><option>After Food</option><option>Before Food</option><option>Anytime</option></select>
+    </div>
+    <div class="field"><label>Status</label>
+      <select id="editMedStatusInput"><option value="true">Active</option><option value="false">Inactive / Paused</option></select>
+    </div>
+    <div class="modal-actions">
+      <button class="btn btn-outline" onclick="closeModal('editMedOverlay')">Cancel</button>
+      <button class="btn btn-navy" onclick="saveEditedMedication()">Update medication</button>
+    </div>
+  </div>
+</div>
+
 <!-- 3. Add Reminder Modal -->
 <div class="overlay" id="remOverlay">
   <div class="modal">
@@ -654,14 +675,21 @@ function icon(name, size=18, color='currentColor'){
     smile:`<svg ${s}><circle cx="12" cy="12" r="9"/><path d="M8 14s1.5 2 4 2 4-2 4-2"/><line x1="9" y1="9" x2="9.01" y2="9"/><line x1="15" y1="9" x2="15.01" y2="9"/></svg>`,
     battery:`<svg ${s}><rect x="1" y="7" width="18" height="10" rx="2"/><line x1="22" y1="10" x2="22" y2="14"/></svg>`,
     wifi:`<svg ${s}><path d="M5 12.5a11 11 0 0 1 14 0"/><path d="M8.5 16a6 6 0 0 1 7 0"/><line x1="12" y1="19.5" x2="12.01" y2="19.5"/></svg>`,
+    trash:`<svg ${s}><polyline points="3 6 5 6 21 6"/><path d="M19 6v14a2 2 0 0 1-2 2H7a2 2 0 0 1-2-2V6m3 0V4a2 2 0 0 1 2-2h4a2 2 0 0 1 2 2v2"/><line x1="10" y1="11" x2="10" y2="17"/><line x1="14" y1="11" x2="14" y2="17"/></svg>`,
   };
   return map[name] || '';
 }
 
 /* ---------------- API CONFIGURATION ---------------- */
-const API_BASE = (window.location.origin.startsWith('http') && !window.location.origin.includes('file://'))
-  ? window.location.origin
-  : 'http://127.0.0.1:8000';
+const API_BASE = (function() {
+  if (window.API_BASE_OVERRIDE) return window.API_BASE_OVERRIDE;
+  const isLocal = ['localhost', '127.0.0.1', ''].includes(window.location.hostname) || window.location.protocol === 'file:';
+  if (isLocal) {
+    if (window.location.port === '8000') return window.location.origin;
+    return 'http://127.0.0.1:8000';
+  }
+  return window.location.origin;
+})();
 
 function getAuthHeader(){
   const token = localStorage.getItem('caregiver_token');
@@ -1029,7 +1057,7 @@ async function saveMedication(){
       body: JSON.stringify({ name, dosage: dose || 'Standard dose', times, diet }),
     });
     if(!res.ok){
-      const err = await res.json();
+      const err = await res.json().catch(() => ({}));
       alert(err.detail || 'Failed to save medication.');
       return;
     }
@@ -1039,7 +1067,102 @@ async function saveMedication(){
     document.getElementById('medTimesInput').value = '';
     await fetchAuthorizedElders();
   } catch(err){
-    alert('Error connecting to backend medication service.');
+    console.error('Save medication error:', err);
+    alert('Error connecting to backend medication service: ' + (err.message || 'Please ensure backend server is reachable.'));
+  }
+}
+
+function openEditMedModal(medId){
+  const e = elder();
+  if(!e) return;
+  const med = e.medications.find(m => m.id === medId);
+  if(!med){
+    alert('Medication not found.');
+    return;
+  }
+  document.getElementById('editMedIdInput').value = med.id;
+  document.getElementById('editMedNameInput').value = med.name || '';
+  document.getElementById('editMedDoseInput').value = med.dosage || '';
+  document.getElementById('editMedTimesInput').value = (med.times || []).join(', ');
+  
+  const dietSelect = document.getElementById('editMedDietInput');
+  const targetDiet = (med.diet || 'After Food').toLowerCase();
+  for (let i = 0; i < dietSelect.options.length; i++) {
+    if (dietSelect.options[i].value.toLowerCase() === targetDiet) {
+      dietSelect.selectedIndex = i;
+      break;
+    }
+  }
+
+  const statusSelect = document.getElementById('editMedStatusInput');
+  statusSelect.value = (med.status === 'Active') ? 'true' : 'false';
+
+  openModal('editMedOverlay');
+}
+
+async function saveEditedMedication(){
+  const e = elder();
+  if(!e) return;
+  const medId = document.getElementById('editMedIdInput').value;
+  const name = document.getElementById('editMedNameInput').value.trim();
+  const dose = document.getElementById('editMedDoseInput').value.trim();
+  const timesRaw = document.getElementById('editMedTimesInput').value.trim();
+  const diet = document.getElementById('editMedDietInput').value;
+  const isActive = document.getElementById('editMedStatusInput').value === 'true';
+
+  if(!name || !timesRaw){
+    alert('Please enter medication name and at least one scheduled time.');
+    return;
+  }
+  const times = timesRaw.split(',').map(t=>t.trim()).filter(Boolean);
+
+  try {
+    const res = await apiFetch(`/api/caregiver/elders/${e.id}/medications/${medId}`, {
+      method: 'PUT',
+      body: JSON.stringify({
+        name,
+        dosage: dose || 'Standard dose',
+        times,
+        diet,
+        is_active: isActive,
+      }),
+    });
+    if(!res.ok){
+      const err = await res.json().catch(() => ({}));
+      alert(err.detail || 'Failed to update medication.');
+      return;
+    }
+    closeModal('editMedOverlay');
+    await fetchAuthorizedElders();
+  } catch(err){
+    console.error('Update medication error:', err);
+    alert('Error connecting to backend medication service: ' + (err.message || ''));
+  }
+}
+
+async function confirmDeleteMedication(medId){
+  const e = elder();
+  if(!e) return;
+  const med = e.medications.find(m => m.id === medId);
+  const medName = med ? med.name : 'this medication';
+
+  if(!confirm(`Are you sure you want to delete ${medName}? This will remove it from the elder\'s schedule.`)){
+    return;
+  }
+
+  try {
+    const res = await apiFetch(`/api/caregiver/elders/${e.id}/medications/${medId}`, {
+      method: 'DELETE',
+    });
+    if(!res.ok){
+      const err = await res.json().catch(() => ({}));
+      alert(err.detail || 'Failed to delete medication.');
+      return;
+    }
+    await fetchAuthorizedElders();
+  } catch(err){
+    console.error('Delete medication error:', err);
+    alert('Error connecting to backend medication service: ' + (err.message || ''));
   }
 }
 
@@ -1106,6 +1229,32 @@ async function toggleReminder(remId){
     });
   } catch(e){
     console.warn('Could not update reminder status on central backend:', e);
+  }
+}
+
+async function confirmDeleteReminder(remId){
+  const e = elder();
+  if(!e) return;
+  const rem = e.reminders.find(r => r.id === remId);
+  const title = rem ? rem.title : 'this reminder';
+
+  if(!confirm(`Are you sure you want to delete "${title}"?`)){
+    return;
+  }
+
+  try {
+    const res = await apiFetch(`/api/caregiver/elders/${e.id}/reminders/${remId}`, {
+      method: 'DELETE',
+    });
+    if(!res.ok){
+      const err = await res.json().catch(() => ({}));
+      alert(err.detail || 'Failed to delete reminder.');
+      return;
+    }
+    await fetchAuthorizedElders();
+  } catch(err){
+    console.error('Delete reminder error:', err);
+    alert('Error connecting to backend reminder service: ' + (err.message || ''));
   }
 }
 
@@ -1399,7 +1548,11 @@ function medicationHTML(e){
                       <div class="med-icon">${icon('pill',18)}</div>
                       <div><div class="med-name">${m.name}</div><div class="med-dose">${m.dosage}</div></div>
                     </div>
-                    <span class="badge ${m.status==='Active'?'badge-teal':'badge-gray'}">${m.status}</span>
+                    <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap;">
+                      <span class="badge ${m.status==='Active'?'badge-teal':'badge-gray'}">${m.status}</span>
+                      <button class="btn btn-sm btn-outline" style="padding:4px 8px;font-size:12px;display:inline-flex;align-items:center;gap:4px;" title="Edit medication" onclick="openEditMedModal('${m.id}')">${icon('edit',13)} Edit</button>
+                      <button class="btn btn-sm" style="padding:4px 8px;font-size:12px;display:inline-flex;align-items:center;gap:4px;background:#fee2e2;color:#b91c1c;border:1px solid #fecaca;" title="Delete medication" onclick="confirmDeleteMedication('${m.id}')">${icon('trash',13,'#b91c1c')} Delete</button>
+                    </div>
                   </div>
                   <div class="med-meta-row">
                     <div><span class="k">Schedule</span><div class="sched-icons">${times.map(t=>icon(parseInt(t)<17?'sun':'moon',14,'#D97706')).join('')}</div></div>
@@ -1464,7 +1617,10 @@ function remindersHTML(e){
                   <div class="rem-name">${r.title}</div>
                   <div class="rem-meta"><span class="badge ${r.done?'badge-green':'badge-orange'}">${r.done?'Completed':'Pending'}</span> ${r.dose}</div>
                 </div>
-                <button class="btn btn-sm ${r.done?'btn-outline':'btn-navy'}" onclick="toggleReminder('${r.id}')">${r.done?'Undo':'Done'}</button>
+                <div style="display:flex;align-items:center;gap:6px;">
+                  <button class="btn btn-sm ${r.done?'btn-outline':'btn-navy'}" onclick="toggleReminder('${r.id}')">${r.done?'Undo':'Done'}</button>
+                  <button class="btn btn-sm" style="background:#fee2e2;color:#b91c1c;border:1px solid #fecaca;padding:4px 8px;display:inline-flex;align-items:center;gap:4px;" title="Delete reminder" onclick="confirmDeleteReminder('${r.id}')">${icon('trash', 12, '#b91c1c')} Delete</button>
+                </div>
               </div>
             `).join('') || `<div class="empty-note">No reminders found in this category.</div>`}
           </div>

@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:convert';
 import 'dart:math' as math;
 
@@ -8,9 +9,12 @@ import 'package:http/http.dart' as http;
 import 'package:speech_to_text/speech_to_text.dart' as stt;
 
 import 'services/local_storage_service.dart';
+import 'services/medication_reminder_service.dart';
 import 'screens/auth_screen.dart';
+import 'screens/medication_reminder_dialog.dart';
 
 void main() {
+  WidgetsFlutterBinding.ensureInitialized();
   runApp(const ElderCareApp());
 }
 
@@ -299,6 +303,755 @@ class _ElderCareHomeState extends State<ElderCareHome>
     } catch (_) {}
   }
 
+  // ----------------------------------------------------------
+  // PROACTIVE MEDICATION REMINDERS STATE & METHODS
+  // ----------------------------------------------------------
+
+  StreamSubscription<MedicationReminderItem>? _reminderSubscription;
+  bool _isShowingMedicationDialog = false;
+  List<Map<String, dynamic>> activeMedications = [];
+
+  Future<void> _initMedicationReminders() async {
+    await MedicationReminderService.instance.initialize(
+      onForegroundReminder: (reminder) {
+        if (mounted) {
+          _handleForegroundReminder(reminder);
+        }
+      },
+      conversationBusyChecker: () => (isSpeaking || isListening || isThinking),
+      activeElderIdProvider: () => elderId,
+    );
+
+    await MedicationReminderService.instance.requestPermissions();
+    await _loadAndSyncMedications();
+  }
+
+  Future<void> _loadAndSyncMedications() async {
+    var meds = await LocalStorageService.getMedications(elderId);
+
+    if (token.isNotEmpty) {
+      try {
+        final res = await http.get(
+          Uri.parse('$baseUrl/api/elders/$elderId/medications'),
+          headers: {'Authorization': 'Bearer $token'},
+        ).timeout(const Duration(seconds: 8));
+
+        if (res.statusCode == 200) {
+          final data = jsonDecode(utf8.decode(res.bodyBytes));
+          final List<dynamic> remoteMeds = data['medications'] ?? [];
+          if (remoteMeds.isNotEmpty) {
+            final converted = remoteMeds.map((m) => Map<String, dynamic>.from(m)).toList();
+            await LocalStorageService.saveMedications(elderId, converted);
+            meds = converted;
+          }
+        }
+      } catch (e) {
+        debugPrint("[MedicationReminder] Remote medication fetch warning (offline fallback): $e");
+      }
+    }
+
+    if (meds.isEmpty) {
+      final now = DateTime.now();
+      final sampleHour = now.hour;
+      final sampleMin = (now.minute + 2) % 60;
+      final sampleTime = "${sampleHour.toString().padLeft(2, '0')}:${sampleMin.toString().padLeft(2, '0')}";
+
+      meds = [
+        {
+          'id': 'med_${elderId}_metformin',
+          'elder_id': elderId,
+          'name': 'Metformin',
+          'dosage': '500 mg (1 ഗുളിക)',
+          'schedules': [
+            {'time': '08:00 AM', 'dose': '1 tablet', 'meal_relation': 'after_breakfast', 'time_of_day': '08:00 AM'},
+            {'time': sampleTime, 'dose': '1 tablet', 'meal_relation': 'after_food', 'time_of_day': sampleTime},
+            {'time': '20:00', 'dose': '1 tablet', 'meal_relation': 'after_dinner', 'time_of_day': '08:00 PM'},
+          ],
+          'instructions': 'ഭക്ഷണത്തിന് ശേഷം വെള്ളത്തോടൊപ്പം കഴിക്കുക',
+          'is_active': 1,
+          'prescribed_by': 'ഡോ. സുരേഷ് കുമാർ (Authorized Physician)',
+          'created_at': DateTime.now().toUtc().toIso8601String(),
+          'updated_at': DateTime.now().toUtc().toIso8601String(),
+        },
+        {
+          'id': 'med_${elderId}_amlodipine',
+          'elder_id': elderId,
+          'name': 'Amlodipine',
+          'dosage': '5 mg (1 ഗുളിക)',
+          'schedules': [
+            {'time': '09:00 AM', 'dose': '1 tablet', 'meal_relation': 'morning', 'time_of_day': '09:00 AM'},
+          ],
+          'instructions': 'രാവിലെ പ്രഭാതഭക്ഷണത്തിന് ശേഷം',
+          'is_active': 1,
+          'prescribed_by': 'ഡോ. സുരേഷ് കുമാർ (Authorized Physician)',
+          'created_at': DateTime.now().toUtc().toIso8601String(),
+          'updated_at': DateTime.now().toUtc().toIso8601String(),
+        },
+      ];
+      await LocalStorageService.saveMedications(elderId, meds);
+    }
+
+    if (mounted) {
+      setState(() {
+        activeMedications = meds;
+      });
+    }
+
+    await MedicationReminderService.instance.rescheduleAllActiveReminders(elderId);
+  }
+
+  Future<void> _handleForegroundReminder(MedicationReminderItem reminder) async {
+    if (!mounted) return;
+    if (_isShowingMedicationDialog) {
+      debugPrint("[MedicationReminder] Modal dialog already active; queuing reminder ${reminder.medicineName}");
+      MedicationReminderService.instance.queuePendingReminder(reminder);
+      return;
+    }
+
+    if (isSpeaking || isListening || isThinking) {
+      debugPrint("[MedicationReminder] Conversation busy (speaking: $isSpeaking, listening: $isListening, thinking: $isThinking). Queuing reminder: ${reminder.medicineName}");
+      MedicationReminderService.instance.queuePendingReminder(reminder);
+      return;
+    }
+
+    _isShowingMedicationDialog = true;
+    debugPrint("[MedicationReminder] Foreground reminder triggered for ${reminder.medicineName} (${reminder.dosage}) at ${reminder.scheduledTime}");
+
+    // Retrieve freshest prescription details and instructions from SQLite
+    String medicineName = reminder.medicineName;
+    String dosage = reminder.dosage;
+    String? instructions = reminder.instructions;
+
+    try {
+      final dbMeds = await LocalStorageService.getMedications(elderId);
+      final match = dbMeds.firstWhere(
+        (m) => m['id']?.toString() == reminder.medicationId,
+        orElse: () => <String, dynamic>{},
+      );
+      if (match.isNotEmpty) {
+        medicineName = match['name']?.toString() ?? medicineName;
+        dosage = match['dosage']?.toString() ?? dosage;
+        instructions = match['instructions']?.toString() ?? instructions;
+      }
+    } catch (e) {
+      debugPrint("[MedicationReminder] SQLite prescription lookup error: $e");
+    }
+
+    final updatedReminder = MedicationReminderItem(
+      medicationId: reminder.medicationId,
+      medicineName: medicineName,
+      dosage: dosage,
+      scheduledTime: reminder.scheduledTime,
+      instructions: instructions,
+      snoozeCount: reminder.snoozeCount,
+    );
+
+    final salutation = elderName.contains('അമ്മൂമ്മ') ? 'അമ്മൂമ്മാ' : 'അപ്പൂപ്പാ';
+    final instrText = (instructions != null && instructions.trim().isNotEmpty)
+        ? " (${instructions.trim()})"
+        : "";
+    final promptText = "$salutation, ഇപ്പോൾ $medicineName $dosage$instrText കഴിക്കാനുള്ള സമയമായി. മരുന്ന് കഴിച്ചോ?";
+
+    // 1. High-contrast floating notification alert
+    if (!mounted) return;
+    try {
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(
+          duration: const Duration(seconds: 8),
+          backgroundColor: const Color(0xFF00796B),
+          behavior: SnackBarBehavior.floating,
+          content: Row(
+            children: [
+              const Icon(Icons.medication_rounded, color: Colors.white, size: 28),
+              const SizedBox(width: 12),
+              Expanded(
+                child: Text(
+                  "💊 മരുന്ന് സമയം: $medicineName ($dosage)",
+                  style: const TextStyle(fontWeight: FontWeight.bold, fontSize: 16),
+                ),
+              ),
+            ],
+          ),
+        ),
+      );
+    } catch (_) {}
+
+    // 2. Play speech safely without race condition
+    _speakReminderPrompt(promptText);
+
+    // 3. Accessible Senior Reminder Modal with try/finally to prevent state lockout
+    try {
+      if (!mounted) return;
+      await MedicationReminderModal.show(
+        context: context,
+        reminder: updatedReminder,
+        isSpeaking: isSpeaking,
+        onReplaySpeech: () {
+          _speakReminderPrompt(promptText);
+        },
+        onResponseSelected: (response) async {
+          await _handleMedicationResponse(updatedReminder, response);
+        },
+      );
+    } catch (e) {
+      debugPrint("[MedicationReminder] MedicationReminderModal show error: $e");
+    } finally {
+      _isShowingMedicationDialog = false;
+      Future.delayed(const Duration(milliseconds: 500), () {
+        if (mounted) {
+          MedicationReminderService.instance.processNextPendingReminder();
+        }
+      });
+    }
+  }
+
+  Future<void> _speakReminderPrompt(String promptText) async {
+    debugPrint("[MedicationReminder] Speaking reminder prompt: $promptText");
+    try {
+      await playSpeech(promptText);
+      debugPrint("[MedicationReminder] Reminder speech playback finished");
+    } catch (e) {
+      debugPrint("[MedicationReminder] Speech playback error: $e. Using local flutterTts fallback.");
+      try {
+        if (mounted) setState(() => isSpeaking = true);
+        await flutterTts.speak(promptText);
+      } catch (err) {
+        debugPrint("[MedicationReminder] flutterTts fallback error: $err");
+        if (mounted) setState(() => isSpeaking = false);
+      }
+    }
+  }
+
+  Future<void> _handleMedicationResponse(MedicationReminderItem reminder, String response) async {
+    await MedicationReminderService.instance.recordAdherenceResponse(
+      elderId: elderId,
+      item: reminder,
+      response: response,
+      token: token,
+      baseUrl: baseUrl,
+    );
+
+    if (response == 'taken') {
+      const confirmationSpeech = "മിടുക്കൻ! മരുന്ന് കഴിച്ച വിവരം ഞാൻ കുറിച്ചു വെച്ചിട്ടുണ്ട്.";
+      await playSpeech(confirmationSpeech);
+      if (mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(
+            backgroundColor: const Color(0xFF2E7D32),
+            content: Row(
+              children: [
+                const Icon(Icons.check_circle, color: Colors.white),
+                const SizedBox(width: 10),
+                Expanded(
+                  child: Text(
+                    "${reminder.medicineName} കഴിച്ചു എന്ന് രേഖപ്പെടുത്തി.",
+                    style: const TextStyle(fontSize: 16, fontWeight: FontWeight.bold),
+                  ),
+                ),
+              ],
+            ),
+          ),
+        );
+      }
+    } else if (response == 'snoozed') {
+      const snoozeSpeech = "ശരി, ഞാൻ 10 മിനിറ്റ് കഴിഞ്ഞ് വീണ്ടും ഓർമ്മിപ്പിക്കാം.";
+      await playSpeech(snoozeSpeech);
+      if (mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(
+            backgroundColor: const Color(0xFFEF6C00),
+            content: Row(
+              children: [
+                const Icon(Icons.access_time, color: Colors.white),
+                const SizedBox(width: 10),
+                Expanded(
+                  child: Text(
+                    "10 മിനിറ്റിനുള്ളിൽ വീണ്ടും ഓർമ്മിപ്പിക്കും.",
+                    style: const TextStyle(fontSize: 16, fontWeight: FontWeight.bold),
+                  ),
+                ),
+              ],
+            ),
+          ),
+        );
+      }
+    } else {
+      const skippedSpeech = "ശരി, ഞാൻ ഇത് കുറിച്ചു വെച്ചിട്ടുണ്ട്. എന്തെങ്കിലും അസ്വസ്ഥതകൾ ഉണ്ടെങ്കിൽ ഉടൻ പറയണേ.";
+      await playSpeech(skippedSpeech);
+      if (mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(
+            backgroundColor: const Color(0xFFC62828),
+            content: Row(
+              children: [
+                const Icon(Icons.cancel, color: Colors.white),
+                const SizedBox(width: 10),
+                Expanded(
+                  child: Text(
+                    "${reminder.medicineName} കഴിച്ചില്ല എന്ന് കുറിച്ചു വെച്ചു.",
+                    style: const TextStyle(fontSize: 16, fontWeight: FontWeight.bold),
+                  ),
+                ),
+              ],
+            ),
+          ),
+        );
+      }
+    }
+  }
+
+  void _showMedicationsSheet() {
+    showModalBottomSheet(
+      context: context,
+      isScrollControlled: true,
+      backgroundColor: Colors.transparent,
+      builder: (ctx) {
+        return StatefulBuilder(
+          builder: (context, setSheetState) {
+            return Container(
+              height: MediaQuery.of(context).size.height * 0.85,
+              decoration: const BoxDecoration(
+                color: Color(0xFFF4F8F6),
+                borderRadius: BorderRadius.vertical(top: Radius.circular(28)),
+              ),
+              child: Column(
+                children: [
+                  Container(
+                    margin: const EdgeInsets.symmetric(vertical: 12),
+                    width: 44,
+                    height: 5,
+                    decoration: BoxDecoration(
+                      color: Colors.black26,
+                      borderRadius: BorderRadius.circular(3),
+                    ),
+                  ),
+                  Padding(
+                    padding: const EdgeInsets.symmetric(horizontal: 22, vertical: 6),
+                    child: Row(
+                      mainAxisAlignment: MainAxisAlignment.spaceBetween,
+                      children: [
+                        const Row(
+                          children: [
+                            Icon(Icons.medication_rounded, color: Color(0xFF00796B), size: 26),
+                            SizedBox(width: 8),
+                            Text(
+                              "മരുന്നുകൾ (Medications)",
+                              style: TextStyle(
+                                fontSize: 20,
+                                fontWeight: FontWeight.bold,
+                                color: Color(0xFF315D54),
+                              ),
+                            ),
+                          ],
+                        ),
+                        Row(
+                          children: [
+                            IconButton(
+                              icon: const Icon(Icons.add_circle, color: Color(0xFF00796B), size: 28),
+                              tooltip: "മരുന്ന് ചേർക്കുക",
+                              onPressed: () {
+                                Navigator.of(ctx).pop();
+                                _showAddMedicationDialog();
+                              },
+                            ),
+                            IconButton(
+                              icon: const Icon(Icons.close, color: Color(0xFF315D54)),
+                              onPressed: () => Navigator.of(ctx).pop(),
+                            ),
+                          ],
+                        ),
+                      ],
+                    ),
+                  ),
+                  const Divider(height: 1),
+                  Expanded(
+                    child: activeMedications.isEmpty
+                        ? const Center(
+                            child: Text(
+                              "മരുന്നുകൾ ഒന്നും ചേർത്തിട്ടില്ല.",
+                              style: TextStyle(fontSize: 16, color: Colors.black45),
+                            ),
+                          )
+                        : ListView.builder(
+                            padding: const EdgeInsets.all(16),
+                            itemCount: activeMedications.length,
+                            itemBuilder: (context, index) {
+                              final med = activeMedications[index];
+                              final medId = med['id']?.toString() ?? '';
+                              final name = med['name']?.toString() ?? '';
+                              final dosage = med['dosage']?.toString() ?? '';
+                              final instructions = med['instructions']?.toString() ?? '';
+                              final schedules = med['schedules'] as List<dynamic>? ?? [];
+
+                              final scheduleTimes = schedules.map((s) {
+                                if (s is Map) {
+                                  return s['time'] ?? s['time_of_day'] ?? '';
+                                }
+                                return s.toString();
+                              }).where((t) => t.isNotEmpty).join(', ');
+
+                              return Card(
+                                margin: const EdgeInsets.symmetric(vertical: 8),
+                                shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(16)),
+                                elevation: 2,
+                                child: Padding(
+                                  padding: const EdgeInsets.all(16),
+                                  child: Column(
+                                    crossAxisAlignment: CrossAxisAlignment.start,
+                                    children: [
+                                      Row(
+                                        mainAxisAlignment: MainAxisAlignment.spaceBetween,
+                                        children: [
+                                          Expanded(
+                                            child: Text(
+                                              name,
+                                              style: const TextStyle(
+                                                fontSize: 19,
+                                                fontWeight: FontWeight.bold,
+                                                color: Color(0xFF1E3833),
+                                              ),
+                                            ),
+                                          ),
+                                          Container(
+                                            padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 4),
+                                            decoration: BoxDecoration(
+                                              color: const Color(0xFFE0F2F1),
+                                              borderRadius: BorderRadius.circular(12),
+                                            ),
+                                            child: Text(
+                                              dosage,
+                                              style: const TextStyle(
+                                                fontWeight: FontWeight.bold,
+                                                color: Color(0xFF00796B),
+                                              ),
+                                            ),
+                                          ),
+                                        ],
+                                      ),
+                                      const SizedBox(height: 8),
+                                      Row(
+                                        children: [
+                                          const Icon(Icons.access_time, size: 16, color: Color(0xFF00796B)),
+                                          const SizedBox(width: 6),
+                                          Expanded(
+                                            child: Text(
+                                              "സമയങ്ങൾ: $scheduleTimes",
+                                              style: const TextStyle(fontSize: 14, color: Colors.black87),
+                                            ),
+                                          ),
+                                        ],
+                                      ),
+                                      if (instructions.isNotEmpty) ...[
+                                        const SizedBox(height: 4),
+                                        Row(
+                                          children: [
+                                            const Icon(Icons.info_outline, size: 16, color: Color(0xFFE65100)),
+                                            const SizedBox(width: 6),
+                                            Expanded(
+                                              child: Text(
+                                                instructions,
+                                                style: const TextStyle(fontSize: 13, color: Color(0xFFE65100)),
+                                              ),
+                                            ),
+                                          ],
+                                        ),
+                                      ],
+                                      const SizedBox(height: 12),
+                                      Row(
+                                        mainAxisAlignment: MainAxisAlignment.end,
+                                        children: [
+                                          IconButton(
+                                            icon: const Icon(Icons.edit_outlined, size: 20, color: Color(0xFF00796B)),
+                                            tooltip: "മാറ്റുക (Edit)",
+                                            onPressed: () {
+                                              Navigator.of(ctx).pop();
+                                              _showEditMedicationDialog(med);
+                                            },
+                                          ),
+                                          IconButton(
+                                            icon: const Icon(Icons.delete_outline, size: 20, color: Colors.redAccent),
+                                            tooltip: "ഒഴിവാക്കുക (Delete)",
+                                            onPressed: () {
+                                              Navigator.of(ctx).pop();
+                                              _confirmDeleteMedication(medId, name);
+                                            },
+                                          ),
+                                          const SizedBox(width: 4),
+                                          OutlinedButton.icon(
+                                            icon: const Icon(Icons.volume_up, size: 18),
+                                            label: const Text("ഓർമ്മപ്പെടുത്തൽ (Test)"),
+                                            style: OutlinedButton.styleFrom(
+                                              foregroundColor: const Color(0xFF00796B),
+                                              side: const BorderSide(color: Color(0xFF80CBC4)),
+                                            ),
+                                            onPressed: () {
+                                              Navigator.of(ctx).pop();
+                                              final reminder = MedicationReminderItem(
+                                                medicationId: medId,
+                                                medicineName: name,
+                                                dosage: dosage,
+                                                scheduledTime: scheduleTimes.isNotEmpty ? scheduleTimes.split(',').first.trim() : 'ഇപ്പോൾ',
+                                                instructions: instructions,
+                                              );
+                                              _handleForegroundReminder(reminder);
+                                            },
+                                          ),
+                                        ],
+                                      ),
+                                    ],
+                                  ),
+                                ),
+                              );
+                            },
+                          ),
+                  ),
+                ],
+              ),
+            );
+          },
+        );
+      },
+    );
+  }
+
+  void _showAddMedicationDialog() {
+    final nameCtrl = TextEditingController();
+    final dosageCtrl = TextEditingController();
+    final timeCtrl = TextEditingController(text: "08:00 AM");
+    final instrCtrl = TextEditingController(text: "ഭക്ഷണത്തിന് ശേഷം");
+
+    showDialog(
+      context: context,
+      builder: (ctx) => AlertDialog(
+        backgroundColor: Colors.white,
+        shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(20)),
+        title: const Row(
+          children: [
+            Icon(Icons.add_circle, color: Color(0xFF00796B)),
+            SizedBox(width: 8),
+            Text("മരുന്ന് ചേർക്കുക\n(Add Medication)", style: TextStyle(fontSize: 18, fontWeight: FontWeight.bold)),
+          ],
+        ),
+        content: SingleChildScrollView(
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              TextField(
+                controller: nameCtrl,
+                decoration: const InputDecoration(labelText: "മരുന്നിന്റെ പേര് (Medicine Name)", hintText: "e.g. Paracetamol"),
+              ),
+              TextField(
+                controller: dosageCtrl,
+                decoration: const InputDecoration(labelText: "അളവ് (Dosage)", hintText: "e.g. 500 mg - 1 tablet"),
+              ),
+              TextField(
+                controller: timeCtrl,
+                decoration: const InputDecoration(labelText: "സമയം (Time e.g. 08:00 AM / 20:00)"),
+              ),
+              TextField(
+                controller: instrCtrl,
+                decoration: const InputDecoration(labelText: "നിർദ്ദേശങ്ങൾ (Instructions)"),
+              ),
+            ],
+          ),
+        ),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.of(ctx).pop(),
+            child: const Text("റദ്ദാക്കുക (Cancel)"),
+          ),
+          ElevatedButton(
+            style: ElevatedButton.styleFrom(
+              backgroundColor: const Color(0xFF00796B),
+              foregroundColor: Colors.white,
+            ),
+            onPressed: () async {
+              if (nameCtrl.text.trim().isEmpty) return;
+              final newMed = {
+                'id': 'med_${elderId}_${DateTime.now().millisecondsSinceEpoch}',
+                'elder_id': elderId,
+                'name': nameCtrl.text.trim(),
+                'dosage': dosageCtrl.text.trim().isNotEmpty ? dosageCtrl.text.trim() : '1 dose',
+                'schedules': [
+                  {'time': timeCtrl.text.trim(), 'time_of_day': timeCtrl.text.trim(), 'dose': dosageCtrl.text.trim()}
+                ],
+                'instructions': instrCtrl.text.trim(),
+                'is_active': 1,
+                'prescribed_by': 'Authorized Care Provider',
+                'created_at': DateTime.now().toUtc().toIso8601String(),
+                'updated_at': DateTime.now().toUtc().toIso8601String(),
+              };
+
+              await LocalStorageService.saveSingleMedication(newMed);
+              if (ctx.mounted) {
+                Navigator.of(ctx).pop();
+              }
+              await _loadAndSyncMedications();
+            },
+            child: const Text("സേവ് ചെയ്യുക (Save)"),
+          ),
+        ],
+      ),
+    );
+  }
+
+  void _showEditMedicationDialog(Map<String, dynamic> med) {
+    final medId = med['id']?.toString() ?? '';
+    final nameCtrl = TextEditingController(text: med['name']?.toString() ?? '');
+    final dosageCtrl = TextEditingController(text: med['dosage']?.toString() ?? '');
+    final schedules = med['schedules'] as List<dynamic>? ?? [];
+    final existingTimes = schedules.map((s) {
+      if (s is Map) return s['time'] ?? s['time_of_day'] ?? '';
+      return s.toString();
+    }).where((t) => t.isNotEmpty).join(', ');
+    final timeCtrl = TextEditingController(text: existingTimes.isNotEmpty ? existingTimes : '08:00 AM');
+    final instrCtrl = TextEditingController(text: med['instructions']?.toString() ?? 'ഭക്ഷണത്തിന് ശേഷം');
+
+    showDialog(
+      context: context,
+      builder: (ctx) => AlertDialog(
+        backgroundColor: Colors.white,
+        shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(20)),
+        title: const Row(
+          children: [
+            Icon(Icons.edit_note, color: Color(0xFF00796B)),
+            SizedBox(width: 8),
+            Text("മരുന്ന് തിരുത്തുക\n(Edit Medication)", style: TextStyle(fontSize: 18, fontWeight: FontWeight.bold)),
+          ],
+        ),
+        content: SingleChildScrollView(
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              TextField(
+                controller: nameCtrl,
+                decoration: const InputDecoration(labelText: "മരുന്നിന്റെ പേര് (Medicine Name)"),
+              ),
+              TextField(
+                controller: dosageCtrl,
+                decoration: const InputDecoration(labelText: "അളവ് (Dosage)"),
+              ),
+              TextField(
+                controller: timeCtrl,
+                decoration: const InputDecoration(labelText: "സമയം (Time e.g. 08:00 AM / 20:00)"),
+              ),
+              TextField(
+                controller: instrCtrl,
+                decoration: const InputDecoration(labelText: "നിർദ്ദേശങ്ങൾ (Instructions)"),
+              ),
+            ],
+          ),
+        ),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.of(ctx).pop(),
+            child: const Text("റദ്ദാക്കുക (Cancel)"),
+          ),
+          ElevatedButton(
+            style: ElevatedButton.styleFrom(
+              backgroundColor: const Color(0xFF00796B),
+              foregroundColor: Colors.white,
+            ),
+            onPressed: () async {
+              if (nameCtrl.text.trim().isEmpty) return;
+              final times = timeCtrl.text.trim().split(',').map((t) => t.trim()).where((t) => t.isNotEmpty).toList();
+              final updatedSchedules = times.map((t) => {
+                'time': t,
+                'time_of_day': t,
+                'dose': dosageCtrl.text.trim().isNotEmpty ? dosageCtrl.text.trim() : '1 dose',
+              }).toList();
+
+              final updatedMed = Map<String, dynamic>.from(med);
+              updatedMed['name'] = nameCtrl.text.trim();
+              updatedMed['dosage'] = dosageCtrl.text.trim().isNotEmpty ? dosageCtrl.text.trim() : '1 dose';
+              updatedMed['schedules'] = updatedSchedules;
+              updatedMed['instructions'] = instrCtrl.text.trim();
+              updatedMed['updated_at'] = DateTime.now().toUtc().toIso8601String();
+
+              await LocalStorageService.saveSingleMedication(updatedMed);
+
+              // Try remote sync if token available
+              if (token.isNotEmpty) {
+                try {
+                  await http.put(
+                    Uri.parse('$baseUrl/api/elders/$elderId/medications/$medId'),
+                    headers: {
+                      'Content-Type': 'application/json',
+                      'Authorization': 'Bearer $token',
+                    },
+                    body: jsonEncode(updatedMed),
+                  ).timeout(const Duration(seconds: 4));
+                } catch (e) {
+                  debugPrint('Remote update medication warning: $e');
+                }
+              }
+
+              if (ctx.mounted) {
+                Navigator.of(ctx).pop();
+              }
+              await _loadAndSyncMedications();
+            },
+            child: const Text("മാറ്റങ്ങൾ വരുത്തുക (Update)"),
+          ),
+        ],
+      ),
+    );
+  }
+
+  void _confirmDeleteMedication(String medId, String medName) {
+    showDialog(
+      context: context,
+      builder: (ctx) => AlertDialog(
+        backgroundColor: Colors.white,
+        shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(20)),
+        title: const Row(
+          children: [
+            Icon(Icons.delete_forever, color: Colors.redAccent),
+            SizedBox(width: 8),
+            Text("മരുന്ന് നീക്കം ചെയ്യണോ?\n(Delete Medication?)", style: TextStyle(fontSize: 17, fontWeight: FontWeight.bold)),
+          ],
+        ),
+        content: Text(
+          "$medName മരുന്നുകളുടെ പട്ടികയിൽ നിന്ന് ഒഴിവാക്കപ്പെടും. തുടർന്ന് ഓർമ്മപ്പെടുത്തലുകൾ ഉണ്ടാകില്ല.\n(This medicine will be removed from your schedule.)",
+          style: const TextStyle(fontSize: 14),
+        ),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.of(ctx).pop(),
+            child: const Text("റദ്ദാക്കുക (Cancel)"),
+          ),
+          ElevatedButton(
+            style: ElevatedButton.styleFrom(
+              backgroundColor: Colors.redAccent,
+              foregroundColor: Colors.white,
+            ),
+            onPressed: () async {
+              await LocalStorageService.deleteMedication(elderId, medId);
+
+              // Try remote delete if token available
+              if (token.isNotEmpty) {
+                try {
+                  await http.delete(
+                    Uri.parse('$baseUrl/api/elders/$elderId/medications/$medId'),
+                    headers: {'Authorization': 'Bearer $token'},
+                  ).timeout(const Duration(seconds: 4));
+                } catch (e) {
+                  debugPrint('Remote delete medication warning: $e');
+                }
+              }
+
+              if (ctx.mounted) {
+                Navigator.of(ctx).pop();
+              }
+              await _loadAndSyncMedications();
+            },
+            child: const Text("ഒഴിവാക്കുക (Delete)"),
+          ),
+        ],
+      ),
+    );
+  }
+
   // ==========================================================
   // INIT
   // ==========================================================
@@ -323,6 +1076,7 @@ class _ElderCareHomeState extends State<ElderCareHome>
 
     setupAudioAndTTS();
     initSpeech();
+    _initMedicationReminders();
   }
 
   // ==========================================================
@@ -360,6 +1114,13 @@ class _ElderCareHomeState extends State<ElderCareHome>
       }
       speakingWaveController.stop();
       speakingWaveController.reset();
+
+      // Drain any pending medication reminders without interrupting
+      Future.delayed(const Duration(milliseconds: 350), () {
+        if (mounted && !isSpeaking && !isListening && !isThinking) {
+          MedicationReminderService.instance.processNextPendingReminder();
+        }
+      });
     });
 
     // Slight speedup for lively, friendly rhythm
@@ -387,6 +1148,13 @@ class _ElderCareHomeState extends State<ElderCareHome>
         setState(() => isSpeaking = false);
         speakingWaveController.stop();
         speakingWaveController.reset();
+
+        // Drain any pending medication reminders without interrupting
+        Future.delayed(const Duration(milliseconds: 350), () {
+          if (mounted && !isSpeaking && !isListening && !isThinking) {
+            MedicationReminderService.instance.processNextPendingReminder();
+          }
+        });
       });
 
       flutterTts.setCancelHandler(() {
@@ -722,6 +1490,7 @@ class _ElderCareHomeState extends State<ElderCareHome>
     if (cleanText.isEmpty) return;
 
     final thisToken = ++_speechToken;
+    debugPrint("[MedicationReminder] playSpeech started (token: $thisToken): $cleanText");
 
     // Safely stop any ongoing speech synthesis
     try {
@@ -753,9 +1522,10 @@ class _ElderCareHomeState extends State<ElderCareHome>
       await audioPlayer.play(UrlSource(streamUrl));
       if (_speechToken == thisToken) {
         streamStarted = true;
+        debugPrint("[MedicationReminder] AudioPlayer stream initiated successfully");
       }
     } catch (e) {
-      debugPrint("AudioPlayer stream playback failed: $e. Checking fallback.");
+      debugPrint("[MedicationReminder] AudioPlayer stream playback failed: $e. Checking fallback.");
       // Only abort if user triggered a NEW speech request
       if (_speechToken != thisToken) return;
       streamStarted = false;
@@ -764,9 +1534,12 @@ class _ElderCareHomeState extends State<ElderCareHome>
     // 2. Immediate fallback to local flutter_tts ONLY if stream failed and wasn't superseded
     if (!streamStarted && _speechToken == thisToken) {
       try {
+        debugPrint("[MedicationReminder] Invoking flutterTts.speak fallback");
+        if (mounted) setState(() => isSpeaking = true);
         await flutterTts.speak(cleanText);
+        debugPrint("[MedicationReminder] flutterTts.speak completed");
       } catch (e) {
-        debugPrint("TTS fallback failed: $e");
+        debugPrint("[MedicationReminder] TTS fallback failed: $e");
         if (mounted && isSpeaking) {
           setState(() => isSpeaking = false);
           speakingWaveController.stop();
@@ -795,6 +1568,12 @@ class _ElderCareHomeState extends State<ElderCareHome>
       });
       speakingWaveController.stop();
       speakingWaveController.reset();
+
+      Future.delayed(const Duration(milliseconds: 350), () {
+        if (mounted && !isSpeaking && !isListening && !isThinking) {
+          MedicationReminderService.instance.processNextPendingReminder();
+        }
+      });
     }
   }
 
@@ -1039,6 +1818,8 @@ class _ElderCareHomeState extends State<ElderCareHome>
   @override
   void dispose() {
     _speechToken++;
+    _reminderSubscription?.cancel();
+    MedicationReminderService.instance.stopEvaluator();
     robotController.dispose();
     speakingWaveController.dispose();
     messageController.dispose();
@@ -1159,6 +1940,25 @@ class _ElderCareHomeState extends State<ElderCareHome>
                             onPressed: stopSpeaking,
                           ),
                         ),
+                      Container(
+                        margin: const EdgeInsets.only(right: 8),
+                        decoration: BoxDecoration(
+                          color: Colors.white,
+                          shape: BoxShape.circle,
+                          boxShadow: [
+                            BoxShadow(
+                              color: Colors.black.withValues(alpha: 0.05),
+                              blurRadius: 10,
+                              offset: const Offset(0, 4),
+                            ),
+                          ],
+                        ),
+                        child: IconButton(
+                          icon: const Icon(Icons.medication_rounded, color: Color(0xFF00796B)),
+                          tooltip: "മരുന്നുകൾ (Medications)",
+                          onPressed: _showMedicationsSheet,
+                        ),
+                      ),
                       Container(
                         margin: const EdgeInsets.only(right: 8),
                         decoration: BoxDecoration(

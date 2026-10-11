@@ -28,11 +28,13 @@ try:
         CaregiverAuthTokenResponse,
         LinkElderRequest,
         CaregiverMedicationCreate,
+        CaregiverMedicationUpdate,
         CaregiverMedicationLogCreate,
         CaregiverReminderCreate,
         CaregiverHealthDiaryCreate,
         CaregiverCopilotChatRequest,
         Medicine,
+        MedicationDosageSchedule,
         MedicationLog,
         HealthDiaryEntry,
     )
@@ -53,11 +55,13 @@ except ImportError:
         CaregiverAuthTokenResponse,
         LinkElderRequest,
         CaregiverMedicationCreate,
+        CaregiverMedicationUpdate,
         CaregiverMedicationLogCreate,
         CaregiverReminderCreate,
         CaregiverHealthDiaryCreate,
         CaregiverCopilotChatRequest,
         Medicine,
+        MedicationDosageSchedule,
         MedicationLog,
         HealthDiaryEntry,
     )
@@ -311,20 +315,123 @@ def add_medication(
     _verify_elder_access(db, caregiver_id, elder_id)
     med_id = f"med_{secrets.token_hex(4)}"
     now_iso = datetime.now(timezone.utc).isoformat()
+
+    schedules: List[MedicationDosageSchedule] = list(payload.schedules) if payload.schedules else []
+    if not schedules and payload.times:
+        for t in payload.times:
+            clean_time = str(t).strip()
+            if clean_time:
+                schedules.append(
+                    MedicationDosageSchedule(
+                        time=clean_time,
+                        time_of_day=clean_time,
+                        dose=payload.dosage or "1 dose",
+                        meal_relation=payload.diet,
+                        special_instructions=payload.instructions or payload.diet,
+                    )
+                )
+
+    instructions = payload.instructions or payload.diet or "Take as directed"
+    prescribed_by = payload.prescribed_by or "Caregiver"
+
     record = Medicine(
         id=med_id,
         elder_id=elder_id,
         name=payload.name,
         dosage=payload.dosage,
-        schedules=payload.schedules,
-        instructions=payload.instructions,
+        schedules=schedules,
+        instructions=instructions,
         is_active=True,
-        prescribed_by=payload.prescribed_by,
+        prescribed_by=prescribed_by,
         created_at=now_iso,
         updated_at=now_iso,
     )
     db.save_medicine(record)
     return {"ok": True, "message": "Medication added successfully.", "medication": record.model_dump()}
+
+
+@router.put(
+    "/elders/{elder_id}/medications/{med_id}",
+    summary="Update an existing medication schedule",
+)
+def update_medication(
+    elder_id: str,
+    med_id: str,
+    payload: CaregiverMedicationUpdate,
+    caregiver_id: str = Depends(get_current_caregiver_id),
+):
+    """Caregiver updates an existing medication schedule."""
+    db = get_central_db()
+    _verify_elder_access(db, caregiver_id, elder_id)
+
+    existing = db.get_medicine(med_id, elder_id)
+    if not existing:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail=f"Medication with id '{med_id}' not found for this elder.",
+        )
+
+    # Process schedules if times or schedules provided
+    updated_schedules = existing.schedules
+    if payload.schedules is not None:
+        updated_schedules = list(payload.schedules)
+    elif payload.times is not None:
+        updated_schedules = []
+        for t in payload.times:
+            clean_time = str(t).strip()
+            if clean_time:
+                updated_schedules.append(
+                    MedicationDosageSchedule(
+                        time=clean_time,
+                        time_of_day=clean_time,
+                        dose=payload.dosage or existing.dosage or "1 dose",
+                        meal_relation=payload.diet or existing.instructions,
+                        special_instructions=payload.instructions or payload.diet or existing.instructions,
+                    )
+                )
+
+    now_iso = datetime.now(timezone.utc).isoformat()
+    updated_record = Medicine(
+        id=existing.id,
+        elder_id=elder_id,
+        name=payload.name if payload.name is not None and payload.name != "" else existing.name,
+        dosage=payload.dosage if payload.dosage is not None and payload.dosage != "" else existing.dosage,
+        schedules=updated_schedules,
+        instructions=payload.instructions if payload.instructions is not None else (payload.diet if payload.diet is not None else existing.instructions),
+        is_active=payload.is_active if payload.is_active is not None else existing.is_active,
+        prescribed_by=payload.prescribed_by if payload.prescribed_by is not None else existing.prescribed_by,
+        created_at=existing.created_at,
+        updated_at=now_iso,
+    )
+    db.save_medicine(updated_record)
+    return {
+        "ok": True,
+        "message": "Medication updated successfully.",
+        "medication": updated_record.model_dump(),
+    }
+
+
+@router.delete(
+    "/elders/{elder_id}/medications/{med_id}",
+    summary="Delete a medication for an elder",
+)
+def delete_medication(
+    elder_id: str,
+    med_id: str,
+    caregiver_id: str = Depends(get_current_caregiver_id),
+):
+    """Caregiver deletes a medication from an elder's profile."""
+    db = get_central_db()
+    _verify_elder_access(db, caregiver_id, elder_id)
+
+    deleted = db.delete_medicine(med_id, elder_id)
+    if not deleted:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail=f"Medication with id '{med_id}' not found for this elder.",
+        )
+
+    return {"ok": True, "message": "Medication deleted successfully.", "medication_id": med_id}
 
 
 @router.get(
@@ -433,6 +540,27 @@ def toggle_reminder_status(
             detail="Reminder not found.",
         )
     return {"ok": True, "reminder": result}
+
+
+@router.delete(
+    "/elders/{elder_id}/reminders/{reminder_id}",
+    summary="Delete a reminder for an elder",
+)
+def delete_reminder_endpoint(
+    elder_id: str,
+    reminder_id: str,
+    caregiver_id: str = Depends(get_current_caregiver_id),
+):
+    """Caregiver deletes a routine reminder for the elder."""
+    db = get_central_db()
+    _verify_elder_access(db, caregiver_id, elder_id)
+    success = db.delete_reminder(elder_id, reminder_id)
+    if not success:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="Reminder not found.",
+        )
+    return {"ok": True, "message": "Reminder deleted successfully.", "reminder_id": reminder_id}
 
 
 # ==========================================

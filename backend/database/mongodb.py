@@ -407,6 +407,48 @@ class CentralDatabase:
                 res.append(Medicine(**d))
             return res
 
+    def get_medicine(self, med_id: str, elder_id: Optional[str] = None) -> Optional[Medicine]:
+        """Retrieves a single medicine by ID."""
+        if self.using_mongo and self.mongo_db is not None:
+            query = {"id": med_id}
+            if elder_id:
+                query["elder_id"] = elder_id
+            doc = self.mongo_db.medicines.find_one(query)
+            if doc:
+                doc.pop("_id", None)
+                return Medicine(**doc)
+            return None
+
+        with sqlite3.connect(str(self.sqlite_path), timeout=15.0) as conn:
+            conn.row_factory = sqlite3.Row
+            if elder_id:
+                cursor = conn.execute("SELECT * FROM medicines WHERE id = ? AND elder_id = ?", (med_id, elder_id))
+            else:
+                cursor = conn.execute("SELECT * FROM medicines WHERE id = ?", (med_id,))
+            r = cursor.fetchone()
+            if not r:
+                return None
+            d = dict(r)
+            d["schedules"] = json.loads(d.pop("schedules_json", "[]"))
+            d["is_active"] = bool(d["is_active"])
+            return Medicine(**d)
+
+    def delete_medicine(self, med_id: str, elder_id: Optional[str] = None) -> bool:
+        """Deletes a medicine by ID."""
+        if self.using_mongo and self.mongo_db is not None:
+            query = {"id": med_id}
+            if elder_id:
+                query["elder_id"] = elder_id
+            self.mongo_db.medicines.delete_one(query)
+
+        with sqlite3.connect(str(self.sqlite_path), timeout=15.0) as conn:
+            if elder_id:
+                cursor = conn.execute("DELETE FROM medicines WHERE id = ? AND elder_id = ?", (med_id, elder_id))
+            else:
+                cursor = conn.execute("DELETE FROM medicines WHERE id = ?", (med_id,))
+            conn.commit()
+            return cursor.rowcount > 0
+
     # ==========================================================================
     # DUPLICATE-SAFE SYNCHRONIZATION PIPELINE
     # ==========================================================================
@@ -743,6 +785,15 @@ class CentralDatabase:
             d["done"] = new_done
             d["updated_at"] = now_iso
             return d
+
+    def delete_reminder(self, elder_id: str, reminder_id: str) -> bool:
+        if self.using_mongo and self.mongo_db is not None:
+            self.mongo_db.reminders.delete_one({"id": reminder_id, "elder_id": elder_id})
+
+        with sqlite3.connect(str(self.sqlite_path), timeout=15.0) as conn:
+            cursor = conn.execute("DELETE FROM reminders WHERE id = ? AND elder_id = ?", (reminder_id, elder_id))
+            conn.commit()
+            return cursor.rowcount > 0
 
 
 _global_central_db: Optional[CentralDatabase] = None

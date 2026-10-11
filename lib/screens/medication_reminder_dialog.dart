@@ -1,0 +1,328 @@
+import 'package:flutter/material.dart';
+import '../services/medication_reminder_service.dart';
+
+/// Senior-Friendly, High-Contrast Accessible Medication Reminder Dialog/Sheet
+/// Provides:
+/// - Clear typography and high contrast for seniors
+/// - Prominent display of authorized dosage & instructions
+/// - 3 large accessible buttons: Taken (കഴിച്ചു), Remind Later (പിന്നീട്), Not Taken (കഴിച്ചില്ല)
+/// - Replay speech audio button
+class MedicationReminderModal extends StatelessWidget {
+  final MedicationReminderItem reminder;
+  final VoidCallback onReplaySpeech;
+  final Function(String response) onResponseSelected;
+  final bool isSpeaking;
+
+  const MedicationReminderModal({
+    super.key,
+    required this.reminder,
+    required this.onReplaySpeech,
+    required this.onResponseSelected,
+    this.isSpeaking = false,
+  });
+
+  static Future<void> show({
+    required BuildContext context,
+    required MedicationReminderItem reminder,
+    required VoidCallback onReplaySpeech,
+    required Function(String response) onResponseSelected,
+    bool isSpeaking = false,
+  }) {
+    return showModalBottomSheet(
+      context: context,
+      isDismissible: false,
+      enableDrag: false,
+      backgroundColor: Colors.transparent,
+      builder: (ctx) => MedicationReminderModal(
+        reminder: reminder,
+        onReplaySpeech: onReplaySpeech,
+        onResponseSelected: (response) {
+          Navigator.of(ctx).pop();
+          onResponseSelected(response);
+        },
+        isSpeaking: isSpeaking,
+      ),
+    );
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    return Container(
+      padding: const EdgeInsets.fromLTRB(22, 18, 22, 28),
+      decoration: const BoxDecoration(
+        color: Color(0xFFF9FBFB),
+        borderRadius: BorderRadius.vertical(top: Radius.circular(32)),
+        boxShadow: [
+          BoxShadow(
+            color: Colors.black26,
+            blurRadius: 24,
+            offset: Offset(0, -6),
+          ),
+        ],
+      ),
+      child: Column(
+        mainAxisSize: MainAxisSize.min,
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        children: [
+          // Header Drag Handle
+          Center(
+            child: Container(
+              width: 48,
+              height: 5,
+              decoration: BoxDecoration(
+                color: Colors.black26,
+                borderRadius: BorderRadius.circular(3),
+              ),
+            ),
+          ),
+          const SizedBox(height: 16),
+
+          // Header: Pill Icon + Title
+          Row(
+            children: [
+              Container(
+                padding: const EdgeInsets.all(12),
+                decoration: BoxDecoration(
+                  color: const Color(0xFFE0F2F1),
+                  borderRadius: BorderRadius.circular(16),
+                  border: Border.all(color: const Color(0xFF80CBC4)),
+                ),
+                child: const Icon(
+                  Icons.medication_rounded,
+                  color: Color(0xFF00796B),
+                  size: 32,
+                ),
+              ),
+              const SizedBox(width: 14),
+              Expanded(
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    const Text(
+                      "മരുന്ന് സമയം! (Medicine Time)",
+                      style: TextStyle(
+                        fontSize: 20,
+                        fontWeight: FontWeight.bold,
+                        color: Color(0xFF1E3833),
+                      ),
+                    ),
+                    const SizedBox(height: 2),
+                    Text(
+                      "സമയക്രമം: ${reminder.scheduledTime}",
+                      style: const TextStyle(
+                        fontSize: 14,
+                        fontWeight: FontWeight.w600,
+                        color: Color(0xFF5A756E),
+                      ),
+                    ),
+                  ],
+                ),
+              ),
+              // Replay Audio button
+              IconButton.filledTonal(
+                icon: Icon(
+                  isSpeaking ? Icons.volume_up : Icons.replay,
+                  color: const Color(0xFF00796B),
+                ),
+                tooltip: "ശബ്ദം വീണ്ടും കേൾക്കുക",
+                onPressed: onReplaySpeech,
+              ),
+            ],
+          ),
+          const SizedBox(height: 16),
+
+          // Medicine Name and Dosage Details Card
+          Container(
+            padding: const EdgeInsets.all(16),
+            decoration: BoxDecoration(
+              color: Colors.white,
+              borderRadius: BorderRadius.circular(20),
+              border: Border.all(color: const Color(0xFFB2DFDB), width: 1.5),
+              boxShadow: [
+                BoxShadow(
+                  color: Colors.black.withValues(alpha: 0.04),
+                  blurRadius: 10,
+                  offset: const Offset(0, 3),
+                ),
+              ],
+            ),
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                Text(
+                  reminder.medicineName,
+                  style: const TextStyle(
+                    fontSize: 24,
+                    fontWeight: FontWeight.bold,
+                    color: Color(0xFF004D40),
+                    letterSpacing: 0.2,
+                  ),
+                ),
+                const SizedBox(height: 6),
+                Row(
+                  children: [
+                    const Icon(Icons.fitness_center, size: 18, color: Color(0xFF00796B)),
+                    const SizedBox(width: 6),
+                    Text(
+                      "അളവ്: ${reminder.dosage}",
+                      style: const TextStyle(
+                        fontSize: 17,
+                        fontWeight: FontWeight.w600,
+                        color: Color(0xFF263238),
+                      ),
+                    ),
+                  ],
+                ),
+                if (reminder.instructions != null &&
+                    reminder.instructions!.trim().isNotEmpty) ...[
+                  const SizedBox(height: 8),
+                  Container(
+                    padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 6),
+                    decoration: BoxDecoration(
+                      color: const Color(0xFFFFF9C4),
+                      borderRadius: BorderRadius.circular(10),
+                      border: Border.all(color: const Color(0xFFFFF176)),
+                    ),
+                    child: Row(
+                      children: [
+                        const Icon(Icons.info_outline, size: 18, color: Color(0xFFF57F17)),
+                        const SizedBox(width: 6),
+                        Expanded(
+                          child: Text(
+                            reminder.instructions!,
+                            style: const TextStyle(
+                              fontSize: 14,
+                              fontWeight: FontWeight.w600,
+                              color: Color(0xFFE65100),
+                            ),
+                          ),
+                        ),
+                      ],
+                    ),
+                  ),
+                ],
+              ],
+            ),
+          ),
+          const SizedBox(height: 20),
+
+          // Question Prompt
+          const Center(
+            child: Text(
+              "നിങ്ങൾ ഈ മരുന്ന് കഴിച്ചോ?",
+              style: TextStyle(
+                fontSize: 19,
+                fontWeight: FontWeight.bold,
+                color: Color(0xFF263238),
+              ),
+            ),
+          ),
+          const SizedBox(height: 16),
+
+          // -------------------------------------------------------------------
+          // ACCESSIBLE ACTION BUTTONS (TAKEN, REMIND LATER, NOT TAKEN)
+          // -------------------------------------------------------------------
+
+          // 1. TAKEN (കഴിച്ചു) - Prominent Emerald Green Button
+          ElevatedButton(
+            key: const ValueKey('btn_med_taken'),
+            onPressed: () => onResponseSelected('taken'),
+            style: ElevatedButton.styleFrom(
+              backgroundColor: const Color(0xFF2E7D32),
+              foregroundColor: Colors.white,
+              padding: const EdgeInsets.symmetric(vertical: 16),
+              elevation: 4,
+              shape: RoundedRectangleBorder(
+                borderRadius: BorderRadius.circular(18),
+              ),
+            ),
+            child: const Row(
+              mainAxisAlignment: MainAxisAlignment.center,
+              children: [
+                Icon(Icons.check_circle_rounded, size: 28),
+                SizedBox(width: 10),
+                Flexible(
+                  child: Text(
+                    "കഴിച്ചു (Taken)",
+                    style: TextStyle(
+                      fontSize: 19,
+                      fontWeight: FontWeight.bold,
+                      letterSpacing: 0.3,
+                    ),
+                    overflow: TextOverflow.ellipsis,
+                  ),
+                ),
+              ],
+            ),
+          ),
+          const SizedBox(height: 12),
+
+          // 2. REMIND LATER (പിന്നീട് ഓർമ്മിപ്പിക്കുക) - Warm Orange Button
+          ElevatedButton(
+            key: const ValueKey('btn_med_snooze'),
+            onPressed: () => onResponseSelected('snoozed'),
+            style: ElevatedButton.styleFrom(
+              backgroundColor: const Color(0xFFEF6C00),
+              foregroundColor: Colors.white,
+              padding: const EdgeInsets.symmetric(vertical: 14),
+              elevation: 2,
+              shape: RoundedRectangleBorder(
+                borderRadius: BorderRadius.circular(18),
+              ),
+            ),
+            child: const Row(
+              mainAxisAlignment: MainAxisAlignment.center,
+              children: [
+                Icon(Icons.access_time_filled_rounded, size: 24),
+                SizedBox(width: 8),
+                Flexible(
+                  child: Text(
+                    "പിന്നീട് ഓർമ്മിപ്പിക്കുക (Remind Later)",
+                    style: TextStyle(
+                      fontSize: 16,
+                      fontWeight: FontWeight.bold,
+                    ),
+                    overflow: TextOverflow.ellipsis,
+                  ),
+                ),
+              ],
+            ),
+          ),
+          const SizedBox(height: 10),
+
+          // 3. NOT TAKEN (കഴിച്ചില്ല) - Outlined Crimson Red Button
+          OutlinedButton(
+            key: const ValueKey('btn_med_skipped'),
+            onPressed: () => onResponseSelected('skipped'),
+            style: OutlinedButton.styleFrom(
+              foregroundColor: const Color(0xFFC62828),
+              side: const BorderSide(color: Color(0xFFE57373), width: 1.8),
+              padding: const EdgeInsets.symmetric(vertical: 12),
+              shape: RoundedRectangleBorder(
+                borderRadius: BorderRadius.circular(18),
+              ),
+            ),
+            child: const Row(
+              mainAxisAlignment: MainAxisAlignment.center,
+              children: [
+                Icon(Icons.cancel_outlined, size: 22, color: Color(0xFFC62828)),
+                SizedBox(width: 8),
+                Flexible(
+                  child: Text(
+                    "കഴിച്ചില്ല (Not Taken)",
+                    style: TextStyle(
+                      fontSize: 16,
+                      fontWeight: FontWeight.bold,
+                      color: Color(0xFFC62828),
+                    ),
+                    overflow: TextOverflow.ellipsis,
+                  ),
+                ),
+              ],
+            ),
+          ),
+        ],
+      ),
+    );
+  }
+}
