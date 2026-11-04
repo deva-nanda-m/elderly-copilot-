@@ -21,8 +21,8 @@ if CURRENT_DIR not in sys.path:
 from fastapi.testclient import TestClient
 from main import app
 from auth.security import create_access_token
-from database.mongodb import get_central_db
-from database.schemas import ChatMessageRecord, MessageRole, SyncOperation, SyncBatchRequest, SyncActionType
+from backend.database.mongodb import get_central_db
+from backend.database.schemas import ChatMessageRecord, MessageRole, SyncOperation, SyncBatchRequest, SyncActionType
 
 
 class TestChatPersistence(unittest.TestCase):
@@ -198,6 +198,38 @@ class TestChatPersistence(unittest.TestCase):
         )
         self.assertEqual(res.status_code, 403)
         self.assertIn("different elder", res.json()["detail"].lower())
+
+    def test_06_dialogue_sanitization_removes_internal_fragments_and_thoughts(self):
+        """Verify internal fragments such as 'hashtags, asterisks. -> Verified.' and thoughts are stripped."""
+        from main import _sanitize_dialogue_text
+
+        # Test case 1: Internal fragment followed by Malayalam response
+        raw_1 = "hashtags, asterisks. -> Verified. അപ്പൂപ്പാ, സുഖമാണോ? ഇന്ന് മരുന്നൊക്കെ കൃത്യമായി കഴിച്ചോ?"
+        clean_1 = _sanitize_dialogue_text(raw_1)
+        self.assertNotIn("Verified", clean_1)
+        self.assertNotIn("hashtags", clean_1)
+        self.assertNotIn("asterisks", clean_1)
+        self.assertIn("അപ്പൂപ്പാ, സുഖമാണോ?", clean_1)
+        self.assertIn("കഴിച്ചോ?", clean_1)
+
+        # Test case 2: XML thought tags
+        raw_2 = "<thought>Checking rules:\n- No hashtags, asterisks. -> Verified.</thought>അമ്മൂമ്മേ, ഇന്ന് നല്ല സന്തോഷത്തിലാണോ?"
+        clean_2 = _sanitize_dialogue_text(raw_2)
+        self.assertNotIn("<thought>", clean_2)
+        self.assertNotIn("Verified", clean_2)
+        self.assertEqual(clean_2, "അമ്മൂമ്മേ, ഇന്ന് നല്ല സന്തോഷത്തിലാണോ?")
+
+        # Test case 3: Multi-line rule verification
+        raw_3 = "Constraint 1: Malayalam language -> Verified.\nConstraint 2: No asterisks, hashtags. -> Verified.\nഎന്റെ പൊന്നപ്പൂപ്പന് സുഖമാണോ?"
+        clean_3 = _sanitize_dialogue_text(raw_3)
+        self.assertNotIn("Constraint", clean_3)
+        self.assertNotIn("Verified", clean_3)
+        self.assertEqual(clean_3, "എന്റെ പൊന്നപ്പൂപ്പന് സുഖമാണോ?")
+
+        # Test case 4: Terminal punctuation appended if missing
+        raw_4 = "അപ്പൂപ്പാ സുഖമാണോ"
+        clean_4 = _sanitize_dialogue_text(raw_4)
+        self.assertTrue(clean_4.endswith("."))
 
 
 if __name__ == "__main__":

@@ -25,15 +25,15 @@ os.environ["SENTIMENT_DB_PATH"] = str(Path(__file__).resolve().parent / "temp_te
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 from main import app
-from database.mongodb import get_central_db
-from database.schemas import ElderInDB, CaregiverInDB, Medicine, MedicationDosageSchedule
+from backend.database.mongodb import get_central_db
+from backend.database.schemas import ElderInDB, CaregiverInDB, Medicine, MedicationDosageSchedule
 from auth.security import hash_password, generate_caregiver_linking_code
 
 
 class CaregiverDashboardTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
-        import database.mongodb as mongo_mod
+        import backend.database.mongodb as mongo_mod
         mongo_mod._global_central_db = None
 
         for path in [os.environ.get("CENTRAL_DB_PATH"), os.environ.get("SENTIMENT_DB_PATH")]:

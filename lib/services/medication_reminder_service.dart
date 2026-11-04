@@ -7,81 +7,205 @@ import 'package:timezone/data/latest_all.dart' as tz;
 import 'package:timezone/timezone.dart' as tz;
 import 'local_storage_service.dart';
 
-/// Represents a scheduled medication dose prompt
+/// Represents a scheduled medication dose prompt (supports single or multiple simultaneous medicines)
 class MedicationReminderItem {
-  final String medicationId;
-  final String medicineName;
-  final String dosage;
+  final String reminderId;
+  final String userId;
   final String scheduledTime; // e.g. "08:00 AM" or "14:30"
-  final String? instructions;
+  final String scheduledDatetime;
+  final String reminderMessage;
+  final String deliveryStatus;
+  final String adherenceStatus;
   final int snoozeCount;
+  final List<Map<String, dynamic>> medicines;
 
-  const MedicationReminderItem({
-    required this.medicationId,
-    required this.medicineName,
-    required this.dosage,
-    required this.scheduledTime,
-    this.instructions,
-    this.snoozeCount = 0,
-  });
+  // Single-med backwards compatibility fields
+  final String _medicationId;
+  final String _medicineName;
+  final String _dosage;
+  final String? _instructions;
+
+  MedicationReminderItem({
+    String? reminderId,
+    String? userId,
+    String? scheduledTime,
+    String? scheduledDatetime,
+    String? reminderMessage,
+    String deliveryStatus = 'pending',
+    String adherenceStatus = 'not_acknowledged',
+    int snoozeCount = 0,
+    List<Map<String, dynamic>>? medicines,
+    String medicationId = '',
+    String medicineName = 'മരുന്ന്',
+    String dosage = '',
+    String? instructions,
+  })  : reminderId = reminderId ??
+            'rem_${userId ?? "elder"}_${DateTime.now().millisecondsSinceEpoch}',
+        userId = userId ?? 'elder_default',
+        scheduledTime = scheduledTime ?? '',
+        scheduledDatetime =
+            scheduledDatetime ?? DateTime.now().toUtc().toIso8601String(),
+        reminderMessage = reminderMessage ?? '',
+        deliveryStatus = deliveryStatus,
+        adherenceStatus = adherenceStatus,
+        snoozeCount = snoozeCount,
+        _medicationId = medicationId,
+        _medicineName = medicineName,
+        _dosage = dosage,
+        _instructions = instructions,
+        medicines = (medicines != null && medicines.isNotEmpty)
+            ? medicines
+            : (medicationId.isNotEmpty
+                ? [
+                    {
+                      'medication_id': medicationId,
+                      'medicine_name': medicineName,
+                      'dosage': dosage,
+                      'instructions': instructions,
+                    }
+                  ]
+                : []);
+
+  String get medicationId {
+    if (medicines.isNotEmpty) {
+      return medicines.first['medication_id']?.toString() ?? _medicationId;
+    }
+    return _medicationId;
+  }
+
+  String get medicineName {
+    if (medicines.isNotEmpty) {
+      return medicines.first['medicine_name']?.toString() ?? _medicineName;
+    }
+    return _medicineName;
+  }
+
+  String get dosage {
+    if (medicines.isNotEmpty) {
+      return medicines.first['dosage']?.toString() ?? _dosage;
+    }
+    return _dosage;
+  }
+
+  String? get instructions {
+    if (medicines.isNotEmpty) {
+      return medicines.first['instructions']?.toString() ?? _instructions;
+    }
+    return _instructions;
+  }
+
+  List<String> get allMedicineNames {
+    if (medicines.isNotEmpty) {
+      return medicines
+          .map((m) => m['medicine_name']?.toString() ?? '')
+          .where((s) => s.isNotEmpty)
+          .toList();
+    }
+    return medicineName.isNotEmpty ? [medicineName] : [];
+  }
+
+  String get malayalamPrompt {
+    if (reminderMessage.trim().isNotEmpty) {
+      return reminderMessage;
+    }
+    if (medicines.length > 1) {
+      final medListStr = medicines
+          .map((m) => "${m['medicine_name']} (${m['dosage']})")
+          .join(', ');
+      return "അമ്മേ, ഇപ്പോൾ നിങ്ങളുടെ മരുന്നുകൾ കഴിക്കേണ്ട സമയമായി: $medListStr. മരുന്ന് കഴിക്കാൻ മറക്കരുതേ.";
+    }
+    final instrText = (instructions != null && instructions!.trim().isNotEmpty)
+        ? " ($instructions)"
+        : "";
+    return "അമ്മേ, ഇപ്പോൾ നിങ്ങളുടെ $medicineName $dosage$instrText കഴിക്കേണ്ട സമയമായി. ഒരു ഗുളിക കഴിക്കാൻ മറക്കരുതേ.";
+  }
 
   Map<String, dynamic> toMap() {
     return {
+      'reminder_id': reminderId,
+      'user_id': userId,
+      'scheduled_time': scheduledTime,
+      'scheduled_datetime': scheduledDatetime,
+      'reminder_message':
+          reminderMessage.isNotEmpty ? reminderMessage : malayalamPrompt,
+      'delivery_status': deliveryStatus,
+      'adherence_status': adherenceStatus,
+      'snooze_count': snoozeCount,
+      'medicines': medicines,
       'medication_id': medicationId,
       'medicine_name': medicineName,
       'dosage': dosage,
-      'scheduled_time': scheduledTime,
       'instructions': instructions,
-      'snooze_count': snoozeCount,
     };
   }
 
   factory MedicationReminderItem.fromMap(Map<String, dynamic> map) {
+    List<Map<String, dynamic>> medsList = [];
+    if (map['medicines'] is List) {
+      medsList = (map['medicines'] as List)
+          .map((e) => Map<String, dynamic>.from(e is Map ? e : {}))
+          .toList();
+    } else if (map['medication_id'] != null) {
+      medsList = [
+        {
+          'medication_id': map['medication_id']?.toString() ?? '',
+          'medicine_name': map['medicine_name']?.toString() ?? 'മരുന്ന്',
+          'dosage': map['dosage']?.toString() ?? '',
+          'instructions': map['instructions']?.toString(),
+        }
+      ];
+    }
+
     return MedicationReminderItem(
+      reminderId: map['reminder_id']?.toString(),
+      userId: map['user_id']?.toString(),
+      scheduledTime: map['scheduled_time']?.toString() ?? '',
+      scheduledDatetime: map['scheduled_datetime']?.toString(),
+      reminderMessage: map['reminder_message']?.toString(),
+      deliveryStatus: map['delivery_status']?.toString() ?? 'pending',
+      adherenceStatus:
+          map['adherence_status']?.toString() ?? 'not_acknowledged',
+      snoozeCount: (map['snooze_count'] as num?)?.toInt() ?? 0,
+      medicines: medsList,
       medicationId: map['medication_id']?.toString() ?? '',
       medicineName: map['medicine_name']?.toString() ?? 'മരുന്ന്',
       dosage: map['dosage']?.toString() ?? '',
-      scheduledTime: map['scheduled_time']?.toString() ?? '',
       instructions: map['instructions']?.toString(),
-      snoozeCount: (map['snooze_count'] as num?)?.toInt() ?? 0,
     );
-  }
-
-  String get malayalamPrompt {
-    final instrText = (instructions != null && instructions!.trim().isNotEmpty)
-        ? " ($instructions)"
-        : "";
-    return "ഇപ്പോൾ $medicineName $dosage$instrText കഴിക്കാനുള്ള സമയമായി. മരുന്ന് കഴിച്ചോ?";
   }
 }
 
 /// Comprehensive Medication Reminder Service for ElderCare Copilot.
 /// Supports:
 /// - Scheduling local notifications via `flutter_local_notifications` and `zonedSchedule`
-/// - Foreground proactive triggers synchronized with Malayalam TTS and robot animations
+/// - Foreground proactive triggers synchronized with Malayalam TTS and animations
 /// - Non-overlapping concurrency protection during active speech/listening
 /// - Background/closed app notification tap handling
+/// - Support for multiple simultaneous medications due in the same time slot
+/// - Pre-cached and Gemini-phrased Malayalam reminders with deterministic offline fallback
 /// - Accessible response logging: Taken (കഴിച്ചു), Remind Later (പിന്നീട്), Not Taken (കഴിച്ചില്ല)
 /// - Offline reminders, app restarts, schedule edits, cancellations, and duplicate prevention
 class MedicationReminderService {
   MedicationReminderService._internal();
-  static final MedicationReminderService instance = MedicationReminderService._internal();
+  static final MedicationReminderService instance =
+      MedicationReminderService._internal();
 
   final FlutterLocalNotificationsPlugin _notificationsPlugin =
       FlutterLocalNotificationsPlugin();
 
   bool _isInitialized = false;
   Timer? _foregroundCheckTimer;
-  StreamSubscription<MedicationReminderItem>? _internalSubscription;
 
   // Single broadcast stream controller for reminders
   final StreamController<MedicationReminderItem> _reminderStreamController =
       StreamController<MedicationReminderItem>.broadcast();
-  Stream<MedicationReminderItem> get reminderStream => _reminderStreamController.stream;
+  Stream<MedicationReminderItem> get reminderStream =>
+      _reminderStreamController.stream;
 
   // Active reminder queue if user is currently speaking/listening
   final List<MedicationReminderItem> _pendingReminderQueue = [];
-  List<MedicationReminderItem> get pendingReminders => List.unmodifiable(_pendingReminderQueue);
+  List<MedicationReminderItem> get pendingReminders =>
+      List.unmodifiable(_pendingReminderQueue);
 
   // Callback to check if host UI conversation is currently busy
   bool Function()? isConversationBusy;
@@ -155,7 +279,8 @@ class MedicationReminderService {
       }
       if (localLoc != null) {
         tz.setLocalLocation(localLoc);
-        debugPrint("[MedicationReminder] Local timezone set to: ${localLoc.name} (${now.timeZoneOffset})");
+        debugPrint(
+            "[MedicationReminder] Local timezone set to: ${localLoc.name} (${now.timeZoneOffset})");
       }
     } catch (e) {
       debugPrint("[MedicationReminder] ensureTimezoneInitialized error: $e");
@@ -163,16 +288,21 @@ class MedicationReminderService {
   }
 
   /// Calculates the next occurrence of a daily scheduled time as a TZDateTime
-  static tz.TZDateTime calculateNextOccurrence(String timeStr, {DateTime? from}) {
+  static tz.TZDateTime calculateNextOccurrence(String timeStr,
+      {DateTime? from}) {
     ensureTimezoneInitialized();
     final parsed = parseTime(timeStr);
-    final base = from != null ? tz.TZDateTime.from(from, tz.local) : tz.TZDateTime.now(tz.local);
+    final base = from != null
+        ? tz.TZDateTime.from(from, tz.local)
+        : tz.TZDateTime.now(tz.local);
     if (parsed == null) {
-      debugPrint("[MedicationReminder] Unparseable time string '$timeStr', defaulting to +1 min");
+      debugPrint(
+          "[MedicationReminder] Unparseable time string '$timeStr', defaulting to +1 min");
       return base.add(const Duration(minutes: 1));
     }
     final (hour, minute) = parsed;
-    var scheduled = tz.TZDateTime(tz.local, base.year, base.month, base.day, hour, minute);
+    var scheduled =
+        tz.TZDateTime(tz.local, base.year, base.month, base.day, hour, minute);
     if (scheduled.isBefore(base)) {
       scheduled = scheduled.add(const Duration(days: 1));
     }
@@ -194,30 +324,8 @@ class MedicationReminderService {
 
     if (_isInitialized) return;
 
-    // 1. Initialize timezone database and select local location
-    try {
-      tz.initializeTimeZones();
-      final now = DateTime.now();
-      tz.Location? localLoc;
-      try {
-        localLoc = tz.getLocation('Asia/Kolkata');
-      } catch (_) {
-        for (final loc in tz.timeZoneDatabase.locations.values) {
-          if (loc.currentTimeZone.offset == now.timeZoneOffset) {
-            localLoc = loc;
-            break;
-          }
-        }
-      }
-      if (localLoc != null) {
-        tz.setLocalLocation(localLoc);
-        debugPrint("[MedicationReminder] Timezone initialized to ${localLoc.name} (offset: ${now.timeZoneOffset})");
-      } else {
-        debugPrint("[MedicationReminder] Timezone initialized using default local: ${tz.local.name}");
-      }
-    } catch (e) {
-      debugPrint("[MedicationReminder] Timezone initialization error: $e");
-    }
+    // 1. Initialize timezone database
+    ensureTimezoneInitialized();
 
     // 2. Platform-specific initialization settings
     const androidSettings = AndroidInitializationSettings('@mipmap/ic_launcher');
@@ -241,7 +349,8 @@ class MedicationReminderService {
         onDidReceiveNotificationResponse: (NotificationResponse response) {
           final payload = response.payload;
           if (payload != null && payload.isNotEmpty) {
-            debugPrint("[MedicationReminder] onDidReceiveNotificationResponse payload: $payload");
+            debugPrint(
+                "[MedicationReminder] onDidReceiveNotificationResponse payload: $payload");
             _handleNotificationPayload(payload);
           }
         },
@@ -249,8 +358,9 @@ class MedicationReminderService {
 
       // Create Android Notification Channel with Importance.max for heads-up alerts
       if (!kIsWeb && defaultTargetPlatform == TargetPlatform.android) {
-        final androidImpl = _notificationsPlugin.resolvePlatformSpecificImplementation<
-            AndroidFlutterLocalNotificationsPlugin>();
+        final androidImpl = _notificationsPlugin
+            .resolvePlatformSpecificImplementation<
+                AndroidFlutterLocalNotificationsPlugin>();
         if (androidImpl != null) {
           const channel = AndroidNotificationChannel(
             'medication_reminders',
@@ -261,11 +371,13 @@ class MedicationReminderService {
             enableVibration: true,
           );
           await androidImpl.createNotificationChannel(channel);
-          debugPrint("[MedicationReminder] Android notification channel created: ${channel.id}");
+          debugPrint(
+              "[MedicationReminder] Android notification channel created: ${channel.id}");
         }
       }
     } catch (e) {
-      debugPrint("[MedicationReminder] MedicationReminderService plugin init exception: $e");
+      debugPrint(
+          "[MedicationReminder] MedicationReminderService plugin init exception: $e");
     }
 
     _isInitialized = true;
@@ -275,18 +387,21 @@ class MedicationReminderService {
 
     // Check if app was launched via tapping a notification while terminated
     try {
-      final launchDetails = await _notificationsPlugin.getNotificationAppLaunchDetails();
+      final launchDetails =
+          await _notificationsPlugin.getNotificationAppLaunchDetails();
       if (launchDetails != null && launchDetails.didNotificationLaunchApp) {
         final payload = launchDetails.notificationResponse?.payload;
         if (payload != null && payload.isNotEmpty) {
-          debugPrint("[MedicationReminder] App launched from notification: $payload");
+          debugPrint(
+              "[MedicationReminder] App launched from notification: $payload");
           Future.delayed(const Duration(milliseconds: 1200), () {
             _handleNotificationPayload(payload);
           });
         }
       }
     } catch (e) {
-      debugPrint("[MedicationReminder] Error checking notification launch details: $e");
+      debugPrint(
+          "[MedicationReminder] Error checking notification launch details: $e");
     }
   }
 
@@ -298,13 +413,16 @@ class MedicationReminderService {
             .resolvePlatformSpecificImplementation<
                 AndroidFlutterLocalNotificationsPlugin>();
         if (androidImpl != null) {
-          final notifGranted = await androidImpl.requestNotificationsPermission();
+          final notifGranted =
+              await androidImpl.requestNotificationsPermission();
           final alarmGranted = await androidImpl.requestExactAlarmsPermission();
-          debugPrint("[MedicationReminder] Android permissions - notifications: $notifGranted, exact alarms: $alarmGranted");
+          debugPrint(
+              "[MedicationReminder] Android permissions - notifications: $notifGranted, exact alarms: $alarmGranted");
           return notifGranted ?? true;
         }
-      } else if (!kIsWeb && (defaultTargetPlatform == TargetPlatform.iOS ||
-          defaultTargetPlatform == TargetPlatform.macOS)) {
+      } else if (!kIsWeb &&
+          (defaultTargetPlatform == TargetPlatform.iOS ||
+              defaultTargetPlatform == TargetPlatform.macOS)) {
         final darwinImpl = _notificationsPlugin
             .resolvePlatformSpecificImplementation<
                 IOSFlutterLocalNotificationsPlugin>();
@@ -332,7 +450,15 @@ class MedicationReminderService {
     try {
       final map = jsonDecode(payload) as Map<String, dynamic>;
       final item = MedicationReminderItem.fromMap(map);
-      debugPrint("[MedicationReminder] Notification tapped payload received for ${item.medicineName}");
+      debugPrint(
+          "[MedicationReminder] Notification tapped payload received for ${item.medicineName}");
+
+      // Mark delivered in local storage
+      LocalStorageService.updateReminderDeliveryStatus(
+        item.reminderId,
+        'delivered',
+        deliveredAt: DateTime.now(),
+      );
 
       // If active conversation is running, queue it gracefully
       if (isConversationBusy != null && isConversationBusy!()) {
@@ -341,7 +467,8 @@ class MedicationReminderService {
         _dispatchReminder(item);
       }
     } catch (e) {
-      debugPrint("[MedicationReminder] Failed to parse notification payload: $e");
+      debugPrint(
+          "[MedicationReminder] Failed to parse notification payload: $e");
     }
   }
 
@@ -349,9 +476,74 @@ class MedicationReminderService {
   // DETERMINISTIC NOTIFICATION ID GENERATOR (PREVENTS DUPLICATES)
   // ---------------------------------------------------------------------------
 
-  static int generateNotificationId(String medId, String timeStr) {
-    final combined = '$medId::$timeStr';
+  static int generateNotificationId(String key, String timeStr) {
+    final combined = '$key::$timeStr';
     return (combined.hashCode & 0x7FFFFFFF) % 1000000;
+  }
+
+  // ---------------------------------------------------------------------------
+  // MALAYALAM CONVERSATIONAL REMINDER GENERATION (GEMINI + OFFLINE FALLBACK)
+  // ---------------------------------------------------------------------------
+
+  /// Generates or retrieves natural Malayalam reminder phrasing via Gemini, with offline fallback template
+  static Future<String> generateReminderMessage({
+    required String userId,
+    required List<Map<String, dynamic>> medicines,
+    required String scheduledTime,
+    String? baseUrl,
+    String? token,
+    http.Client? httpClient,
+  }) async {
+    // 1. If online and backend is reachable, try calling POST /api/medications/generate-message
+    if (baseUrl != null && baseUrl.isNotEmpty) {
+      final client = httpClient ?? http.Client();
+      try {
+        final url = Uri.parse('$baseUrl/api/medications/generate-message');
+        final res = await client.post(
+          url,
+          headers: {
+            'Content-Type': 'application/json',
+            if (token != null && token.isNotEmpty)
+              'Authorization': 'Bearer $token',
+          },
+          body: jsonEncode({
+            'user_id': userId,
+            'medicines': medicines.map((m) => {
+                  'medicine_id': m['medication_id'] ?? m['id'] ?? '',
+                  'name': m['medicine_name'] ?? m['name'] ?? '',
+                  'dosage': m['dosage'] ?? '',
+                  'instructions': m['instructions'],
+                }).toList(),
+            'scheduled_time': scheduledTime,
+          }),
+        ).timeout(const Duration(seconds: 4));
+
+        if (res.statusCode == 200) {
+          final data = jsonDecode(utf8.decode(res.bodyBytes));
+          final msg = data['reminder_message']?.toString();
+          if (msg != null && msg.trim().isNotEmpty) {
+            return msg.trim();
+          }
+        }
+      } catch (e) {
+        debugPrint(
+            "[MedicationReminder] generateReminderMessage API fallback: $e");
+      } finally {
+        if (httpClient == null) client.close();
+      }
+    }
+
+    // 2. Deterministic offline Malayalam template fallback
+    if (medicines.length > 1) {
+      final medListStr = medicines
+          .map((m) => "${m['medicine_name'] ?? m['name']} (${m['dosage']})")
+          .join(', ');
+      return "അമ്മേ, ഇപ്പോൾ നിങ്ങളുടെ മരുന്നുകൾ കഴിക്കേണ്ട സമയമായി: $medListStr. മരുന്ന് കഴിക്കാൻ മറക്കരുതേ.";
+    }
+    final first = medicines.isNotEmpty ? medicines.first : <String, dynamic>{};
+    final name = first['medicine_name'] ?? first['name'] ?? 'മരുന്ന്';
+    final dose = first['dosage'] ?? '';
+    return "അമ്മേ, ഇപ്പോൾ നിങ്ങളുടെ $name $dose കഴിക്കേണ്ട സമയമായി. ഒരു ഗുളിക കഴിക്കാൻ മറക്കരുതേ.";
   }
 
   // ---------------------------------------------------------------------------
@@ -359,10 +551,19 @@ class MedicationReminderService {
   // ---------------------------------------------------------------------------
 
   /// Reschedules all active medication reminders for the elder (e.g., on app start/restart)
-  Future<void> rescheduleAllActiveReminders(String elderId) async {
+  /// Groups multiple medicines due at the same time slot into a single coordinated alert
+  Future<void> rescheduleAllActiveReminders(
+    String elderId, {
+    String? baseUrl,
+    String? token,
+  }) async {
     final meds = await LocalStorageService.getMedications(elderId);
     final now = DateTime.now();
-    debugPrint("[MedicationReminder] Rescheduling all active reminders for elder: $elderId (${meds.length} medications)");
+    debugPrint(
+        "[MedicationReminder] Rescheduling all active reminders for elder: $elderId (${meds.length} medications)");
+
+    // Group active schedules by time slot string (e.g. "08:00 AM")
+    final Map<String, List<Map<String, dynamic>>> slotGroups = {};
 
     for (final med in meds) {
       final medId = med['id']?.toString() ?? '';
@@ -380,30 +581,60 @@ class MedicationReminderService {
         }
 
         if (timeStr != null && timeStr.isNotEmpty) {
-          final reminder = MedicationReminderItem(
-            medicationId: medId,
-            medicineName: name,
-            dosage: dosage,
-            scheduledTime: timeStr,
-            instructions: instructions,
-          );
-
-          await scheduleLocalNotification(reminder);
+          slotGroups.putIfAbsent(timeStr, () => []).add({
+            'medication_id': medId,
+            'medicine_name': name,
+            'dosage': dosage,
+            'instructions': instructions,
+          });
         }
       }
     }
-    debugPrint("[MedicationReminder] Rescheduled ${meds.length} medications for elder $elderId at ${now.toIso8601String()}");
+
+    for (final entry in slotGroups.entries) {
+      final timeStr = entry.key;
+      final medList = entry.value;
+
+      final message = await generateReminderMessage(
+        userId: elderId,
+        medicines: medList,
+        scheduledTime: timeStr,
+        baseUrl: baseUrl,
+        token: token,
+      );
+
+      final reminder = MedicationReminderItem(
+        reminderId:
+            'rem_${elderId}_${timeStr.replaceAll(' ', '_')}_${now.millisecondsSinceEpoch}',
+        userId: elderId,
+        scheduledTime: timeStr,
+        reminderMessage: message,
+        medicines: medList,
+      );
+
+      await scheduleLocalNotification(reminder);
+    }
+    debugPrint(
+        "[MedicationReminder] Rescheduled ${slotGroups.length} reminder time slots for elder $elderId");
   }
 
   /// Schedules a system tray local notification for a medication reminder using zonedSchedule
   Future<void> scheduleLocalNotification(MedicationReminderItem item) async {
     if (kIsWeb) {
-      debugPrint("[MedicationReminder] Web platform: skipping native OS notification for ${item.medicineName}");
+      debugPrint(
+          "[MedicationReminder] Web platform: skipping native OS notification for ${item.medicineName}");
       return;
     }
 
-    final notifId = generateNotificationId(item.medicationId, item.scheduledTime);
+    final notifId =
+        generateNotificationId(item.reminderId, item.scheduledTime);
     final payloadJson = jsonEncode(item.toMap());
+
+    final medSummary = item.medicines.length > 1
+        ? item.medicines
+            .map((m) => "${m['medicine_name']} (${m['dosage']})")
+            .join(', ')
+        : "${item.medicineName} (${item.dosage})";
 
     const androidDetails = AndroidNotificationDetails(
       'medication_reminders',
@@ -432,30 +663,33 @@ class MedicationReminderService {
 
     try {
       final scheduledDate = calculateNextOccurrence(item.scheduledTime);
-      debugPrint("[MedicationReminder] Scheduling local notification (ID: $notifId) for ${item.medicineName} at $scheduledDate");
+      debugPrint(
+          "[MedicationReminder] Scheduling local notification (ID: $notifId) for $medSummary at $scheduledDate");
 
       await _notificationsPlugin.zonedSchedule(
         id: notifId,
         title: '💊 മരുന്ന് കഴിക്കാനുള്ള സമയമായി!',
-        body: '${item.medicineName} (${item.dosage}) കഴിക്കാൻ സമയമായി. ഇവിടെ തൊടൂ.',
+        body: '$medSummary കഴിക്കാൻ സമയമായി. ഇവിടെ തൊടൂ.',
         scheduledDate: scheduledDate,
         notificationDetails: notificationDetails,
         androidScheduleMode: AndroidScheduleMode.exactAllowWhileIdle,
         matchDateTimeComponents: DateTimeComponents.time,
         payload: payloadJson,
       );
-      debugPrint("[MedicationReminder] Notification scheduled successfully for ${item.medicineName} at $scheduledDate");
+      debugPrint(
+          "[MedicationReminder] Notification scheduled successfully for $medSummary at $scheduledDate");
     } catch (e) {
       debugPrint("[MedicationReminder] Local notification scheduling error: $e");
     }
   }
 
   /// Cancels scheduled local notification for a specific medication slot
-  Future<void> cancelReminder(String medicationId, String timeStr) async {
-    final notifId = generateNotificationId(medicationId, timeStr);
+  Future<void> cancelReminder(String reminderIdOrMedId, String timeStr) async {
+    final notifId = generateNotificationId(reminderIdOrMedId, timeStr);
     try {
       await _notificationsPlugin.cancel(id: notifId);
-      debugPrint("[MedicationReminder] Cancelled notification ID: $notifId for med: $medicationId ($timeStr)");
+      debugPrint(
+          "[MedicationReminder] Cancelled notification ID: $notifId for slot: $timeStr");
     } catch (e) {
       debugPrint("[MedicationReminder] Cancel notification error: $e");
     }
@@ -468,7 +702,8 @@ class MedicationReminderService {
         final id = (medicationId.hashCode ^ i).abs() % 1000000;
         await _notificationsPlugin.cancel(id: id);
       }
-      debugPrint("[MedicationReminder] Cancelled all notifications for med: $medicationId");
+      debugPrint(
+          "[MedicationReminder] Cancelled all notifications for med: $medicationId");
     } catch (e) {
       debugPrint("[MedicationReminder] Cancel all notifications error: $e");
     }
@@ -484,17 +719,24 @@ class MedicationReminderService {
     int minutes = 10,
   }) async {
     final now = DateTime.now().add(Duration(minutes: minutes));
-    final snoozedTimeStr = "${now.hour.toString().padLeft(2, '0')}:${now.minute.toString().padLeft(2, '0')}";
+    final snoozedTimeStr =
+        "${now.hour.toString().padLeft(2, '0')}:${now.minute.toString().padLeft(2, '0')}";
     final snoozedItem = MedicationReminderItem(
+      reminderId: '${item.reminderId}_snooze_${item.snoozeCount + 1}',
+      userId: item.userId,
+      scheduledTime: snoozedTimeStr,
+      scheduledDatetime: now.toUtc().toIso8601String(),
+      reminderMessage: item.reminderMessage,
+      medicines: item.medicines,
       medicationId: item.medicationId,
       medicineName: item.medicineName,
       dosage: item.dosage,
-      scheduledTime: snoozedTimeStr,
       instructions: item.instructions,
       snoozeCount: item.snoozeCount + 1,
     );
 
-    debugPrint("[MedicationReminder] Snoozing reminder for ${item.medicineName} by $minutes min (new time: $snoozedTimeStr)");
+    debugPrint(
+        "[MedicationReminder] Snoozing reminder for ${item.medicineName} by $minutes min (new time: $snoozedTimeStr)");
 
     // 1. One-shot delayed timer for foreground app
     Timer(Duration(minutes: minutes), () {
@@ -503,9 +745,11 @@ class MedicationReminderService {
 
     // 2. Scheduled local notification for background app
     if (!kIsWeb) {
-      final snoozeNotifId = generateNotificationId(item.medicationId, 'snooze_${DateTime.now().millisecondsSinceEpoch}');
+      final snoozeNotifId = generateNotificationId(
+          item.reminderId, 'snooze_${DateTime.now().millisecondsSinceEpoch}');
       final payloadJson = jsonEncode(snoozedItem.toMap());
-      final scheduledDate = tz.TZDateTime.now(tz.local).add(Duration(minutes: minutes));
+      final scheduledDate =
+          tz.TZDateTime.now(tz.local).add(Duration(minutes: minutes));
 
       const androidDetails = AndroidNotificationDetails(
         'medication_reminders',
@@ -521,15 +765,18 @@ class MedicationReminderService {
         await _notificationsPlugin.zonedSchedule(
           id: snoozeNotifId,
           title: '⏰ വീണ്ടും ഓർമ്മിപ്പിക്കുന്നു: ${item.medicineName}',
-          body: 'അപ്പൂപ്പാ, ${item.medicineName} (${item.dosage}) കഴിച്ചോ? ഇവിടെ തൊടൂ.',
+          body: 'അമ്മേ, ${item.medicineName} (${item.dosage}) കഴിച്ചോ? ഇവിടെ തൊടൂ.',
           scheduledDate: scheduledDate,
-          notificationDetails: const NotificationDetails(android: androidDetails),
+          notificationDetails:
+              const NotificationDetails(android: androidDetails),
           androidScheduleMode: AndroidScheduleMode.exactAllowWhileIdle,
           payload: payloadJson,
         );
-        debugPrint("[MedicationReminder] Snooze notification scheduled for $scheduledDate");
+        debugPrint(
+            "[MedicationReminder] Snooze notification scheduled for $scheduledDate");
       } catch (e) {
-        debugPrint("[MedicationReminder] Snooze notification scheduling error: $e");
+        debugPrint(
+            "[MedicationReminder] Snooze notification scheduling error: $e");
       }
     }
   }
@@ -569,6 +816,9 @@ class MedicationReminderService {
     final currentMin = now.minute;
     final datePrefix = "${now.year}-${now.month}-${now.day}";
 
+    // Group due medicines by time slot
+    final Map<String, List<Map<String, dynamic>>> dueByTime = {};
+
     final meds = await LocalStorageService.getMedications(elderId);
     for (final med in meds) {
       final medId = med['id']?.toString() ?? '';
@@ -589,28 +839,68 @@ class MedicationReminderService {
 
         // Check if time matches current minute or recent delay (missed/delayed within 3 min)
         if (_isTimeMatching(timeStr, currentHour, currentMin)) {
-          final uniqueDayKey = "$datePrefix-$medId-$timeStr";
-          if (!_recentlyTriggeredKeys.contains(uniqueDayKey)) {
-            _recentlyTriggeredKeys.add(uniqueDayKey);
-            debugPrint("[MedicationReminder] Due reminder detected in foreground: $name ($dosage) at $timeStr");
-
-            // Clean old trigger keys if exceeding 200
-            if (_recentlyTriggeredKeys.length > 200) {
-              _recentlyTriggeredKeys.clear();
-              _recentlyTriggeredKeys.add(uniqueDayKey);
-            }
-
-            final item = MedicationReminderItem(
-              medicationId: medId,
-              medicineName: name,
-              dosage: dosage,
-              scheduledTime: timeStr,
-              instructions: instructions,
-            );
-
-            triggerReminder(item);
-          }
+          dueByTime.putIfAbsent(timeStr, () => []).add({
+            'medication_id': medId,
+            'medicine_name': name,
+            'dosage': dosage,
+            'instructions': instructions,
+          });
         }
+      }
+    }
+
+    // Trigger grouped reminders for each due time slot
+    for (final entry in dueByTime.entries) {
+      final timeStr = entry.key;
+      final medList = entry.value;
+      final uniqueDayKey = "$datePrefix-$elderId-$timeStr";
+
+      if (!_recentlyTriggeredKeys.contains(uniqueDayKey)) {
+        _recentlyTriggeredKeys.add(uniqueDayKey);
+        debugPrint(
+            "[MedicationReminder] Due reminder detected in foreground for $timeStr (${medList.length} medicines)");
+
+        // Clean old trigger keys if exceeding 200
+        if (_recentlyTriggeredKeys.length > 200) {
+          _recentlyTriggeredKeys.clear();
+          _recentlyTriggeredKeys.add(uniqueDayKey);
+        }
+
+        final reminderId =
+            'rem_${elderId}_${now.year}${now.month.toString().padLeft(2, '0')}${now.day.toString().padLeft(2, '0')}_${timeStr.replaceAll(' ', '_')}';
+
+        final message = await generateReminderMessage(
+          userId: elderId,
+          medicines: medList,
+          scheduledTime: timeStr,
+        );
+
+        final item = MedicationReminderItem(
+          reminderId: reminderId,
+          userId: elderId,
+          scheduledTime: timeStr,
+          scheduledDatetime: now.toUtc().toIso8601String(),
+          reminderMessage: message,
+          deliveryStatus: 'delivered',
+          medicines: medList,
+        );
+
+        // Record delivery in local SQLite reminder history
+        await LocalStorageService.saveReminderHistoryItem(
+          reminderId: item.reminderId,
+          userId: item.userId,
+          medicationId: item.medicationId,
+          medicineName:
+              item.medicines.map((m) => m['medicine_name']).join(', '),
+          dosage: item.medicines.map((m) => m['dosage']).join(', '),
+          scheduledDatetime: item.scheduledDatetime,
+          notificationDeliveredAt: now.toUtc().toIso8601String(),
+          reminderMessage: item.malayalamPrompt,
+          deliveryStatus: 'delivered',
+          adherenceStatus: 'not_acknowledged',
+        );
+
+        triggerReminder(item);
       }
     }
   }
@@ -633,7 +923,8 @@ class MedicationReminderService {
 
   /// Triggers a medication reminder safely without interrupting active conversation
   void triggerReminder(MedicationReminderItem item) {
-    debugPrint("[MedicationReminder] Due reminder triggered: ${item.medicineName} at ${item.scheduledTime}");
+    debugPrint(
+        "[MedicationReminder] Due reminder triggered: ${item.medicineName} at ${item.scheduledTime}");
     if (isConversationBusy != null && isConversationBusy!()) {
       queuePendingReminder(item);
     } else {
@@ -644,10 +935,12 @@ class MedicationReminderService {
   /// Queues a pending reminder if the conversation is currently active
   void queuePendingReminder(MedicationReminderItem item) {
     if (!_pendingReminderQueue.any((r) =>
-        r.medicationId == item.medicationId &&
-        r.scheduledTime == item.scheduledTime)) {
+        r.reminderId == item.reminderId ||
+        (r.medicationId == item.medicationId &&
+            r.scheduledTime == item.scheduledTime))) {
       _pendingReminderQueue.add(item);
-      debugPrint("[MedicationReminder] Conversation busy; queued reminder for ${item.medicineName}");
+      debugPrint(
+          "[MedicationReminder] Conversation busy; queued reminder for ${item.medicineName}");
     }
   }
 
@@ -657,7 +950,8 @@ class MedicationReminderService {
     if (isConversationBusy != null && isConversationBusy!()) return;
 
     final nextReminder = _pendingReminderQueue.removeAt(0);
-    debugPrint("[MedicationReminder] Draining queued reminder: ${nextReminder.medicineName}");
+    debugPrint(
+        "[MedicationReminder] Draining queued reminder: ${nextReminder.medicineName}");
     _dispatchReminder(nextReminder);
   }
 
@@ -672,71 +966,92 @@ class MedicationReminderService {
   Future<void> recordAdherenceResponse({
     required String elderId,
     required MedicationReminderItem item,
-    required String response, // 'taken', 'snoozed', 'skipped'
+    required String response, // 'taken', 'snoozed', 'skipped', 'not_taken'
     String? token,
     String? baseUrl,
     http.Client? httpClient,
   }) async {
     final now = DateTime.now();
-    final logId = 'log_${elderId}_${now.millisecondsSinceEpoch}';
-    debugPrint("[MedicationReminder] Recording adherence response '$response' for ${item.medicineName} (logId: $logId)");
+    final adherenceStatus = (response == 'taken')
+        ? 'taken'
+        : ((response == 'snoozed' || response == 'remind_later')
+            ? 'postponed'
+            : 'not_taken');
 
-    // 1. Save to SQLite and queue for idempotent sync
-    await LocalStorageService.saveMedicationLog(
-      id: logId,
-      elderId: elderId,
-      medicineId: item.medicationId,
-      medicineName: item.medicineName,
-      scheduledTime: item.scheduledTime,
-      takenStatus: response,
-      takenAt: now.toUtc().toIso8601String(),
+    debugPrint(
+        "[MedicationReminder] Recording adherence response '$response' ($adherenceStatus) for ${item.medicineName} (reminderId: ${item.reminderId})");
+
+    // 1. Acknowledge in local SQLite reminder history table
+    await LocalStorageService.acknowledgeReminderHistoryItem(
+      item.reminderId,
+      adherenceStatus,
+      acknowledgedAt: now,
       notes: "Response: $response (snooze_count: ${item.snoozeCount})",
-      timestamp: now,
-      syncStatus: 'pending',
     );
 
-    // 2. Action handling
-    if (response == 'snoozed') {
-      await snoozeReminder(item, minutes: 10);
-    } else if (response == 'taken') {
-      await cancelReminder(item.medicationId, item.scheduledTime);
+    // 2. Also save to medication_logs for each individual medicine in the reminder
+    for (final med in item.medicines) {
+      final medId = med['medication_id']?.toString() ?? item.medicationId;
+      final medName = med['medicine_name']?.toString() ?? item.medicineName;
+      final logId = 'log_${elderId}_${medId}_${now.millisecondsSinceEpoch}';
+
+      await LocalStorageService.saveMedicationLog(
+        id: logId,
+        elderId: elderId,
+        medicineId: medId,
+        medicineName: medName,
+        scheduledTime: item.scheduledTime,
+        takenStatus: response,
+        takenAt: now.toUtc().toIso8601String(),
+        notes: "Reminder ID: ${item.reminderId}, Adherence: $adherenceStatus",
+        timestamp: now,
+        syncStatus: 'pending',
+      );
     }
 
-    // 3. Try immediate backend sync if token & baseUrl are provided
+    // 3. Action handling
+    if (response == 'snoozed' || response == 'remind_later') {
+      await snoozeReminder(item, minutes: 10);
+    } else if (response == 'taken') {
+      await cancelReminder(item.reminderId, item.scheduledTime);
+    }
+
+    // 4. Try immediate backend sync if token & baseUrl are provided
     if (token != null && token.isNotEmpty && baseUrl != null) {
+      final client = httpClient ?? http.Client();
       try {
-        final client = httpClient ?? http.Client();
-        final url = Uri.parse('$baseUrl/api/elders/$elderId/medication-logs');
-        final res = await client.post(
-          url,
+        // Acknowledge reminder on backend
+        final ackUrl = Uri.parse(
+            '$baseUrl/api/medications/reminders/${item.reminderId}/acknowledge');
+        final ackRes = await client.post(
+          ackUrl,
           headers: {
             'Content-Type': 'application/json',
             'Authorization': 'Bearer $token',
           },
           body: jsonEncode({
-            'id': logId,
-            'medicine_id': item.medicationId,
-            'medicine_name': item.medicineName,
-            'scheduled_time': item.scheduledTime,
-            'taken_status': response,
-            'taken_at': now.toUtc().toIso8601String(),
-            'notes': "Recorded via ElderCare Copilot voice/modal response",
-            'timestamp': now.toUtc().toIso8601String(),
+            'user_id': elderId,
+            'adherence_status': adherenceStatus,
+            'acknowledged_at': now.toUtc().toIso8601String(),
+            'notes': "Recorded via ElderCare Copilot",
           }),
         );
-        if (res.statusCode == 200 || res.statusCode == 201) {
-          await LocalStorageService.markMedicationLogSynced(logId);
-          debugPrint("[MedicationReminder] Adherence log synced with backend successfully: $logId");
+        if (ackRes.statusCode == 200) {
+          await LocalStorageService.markReminderHistorySynced(item.reminderId);
+          debugPrint(
+              "[MedicationReminder] Reminder acknowledgement synced with backend: ${item.reminderId}");
         }
       } catch (e) {
-        debugPrint("[MedicationReminder] Immediate medication log sync offline fallback: $e");
+        debugPrint(
+            "[MedicationReminder] Immediate medication log sync offline fallback: $e");
+      } finally {
+        if (httpClient == null) client.close();
       }
     }
   }
 
   void dispose() {
     _foregroundCheckTimer?.cancel();
-    _internalSubscription?.cancel();
     _reminderStreamController.close();
   }
 }

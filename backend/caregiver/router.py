@@ -8,39 +8,20 @@ Provides authenticated endpoints for:
 """
 
 import os
+import sys
+from pathlib import Path
 import secrets
 from datetime import datetime, timezone
 from typing import Dict, List, Any, Optional
 from fastapi import APIRouter, Depends, HTTPException, status, Query
 
+backend_dir = str(Path(__file__).resolve().parent.parent)
+project_root = str(Path(__file__).resolve().parent.parent.parent)
+for p in [backend_dir, project_root]:
+    if p not in sys.path:
+        sys.path.insert(0, p)
+
 try:
-    from auth.security import (
-        hash_password,
-        verify_password,
-        create_caregiver_access_token,
-        get_current_caregiver_id,
-    )
-    from database.schemas import (
-        CaregiverSignupRequest,
-        CaregiverLoginRequest,
-        CaregiverProfile,
-        CaregiverInDB,
-        CaregiverAuthTokenResponse,
-        LinkElderRequest,
-        CaregiverMedicationCreate,
-        CaregiverMedicationUpdate,
-        CaregiverMedicationLogCreate,
-        CaregiverReminderCreate,
-        CaregiverHealthDiaryCreate,
-        CaregiverCopilotChatRequest,
-        Medicine,
-        MedicationDosageSchedule,
-        MedicationLog,
-        HealthDiaryEntry,
-    )
-    from database.mongodb import get_central_db
-    from sentiment.database import get_daily_summary, get_historical_trends
-except ImportError:
     from backend.auth.security import (
         hash_password,
         verify_password,
@@ -67,6 +48,33 @@ except ImportError:
     )
     from backend.database.mongodb import get_central_db
     from backend.sentiment.database import get_daily_summary, get_historical_trends
+except (ImportError, ModuleNotFoundError):
+    from auth.security import (
+        hash_password,
+        verify_password,
+        create_caregiver_access_token,
+        get_current_caregiver_id,
+    )
+    from backend.database.schemas import (
+        CaregiverSignupRequest,
+        CaregiverLoginRequest,
+        CaregiverProfile,
+        CaregiverInDB,
+        CaregiverAuthTokenResponse,
+        LinkElderRequest,
+        CaregiverMedicationCreate,
+        CaregiverMedicationUpdate,
+        CaregiverMedicationLogCreate,
+        CaregiverReminderCreate,
+        CaregiverHealthDiaryCreate,
+        CaregiverCopilotChatRequest,
+        Medicine,
+        MedicationDosageSchedule,
+        MedicationLog,
+        HealthDiaryEntry,
+    )
+    from backend.database.mongodb import get_central_db
+    from sentiment.database import get_daily_summary, get_historical_trends
 
 router = APIRouter(prefix="/api/caregiver", tags=["Caregiver Dashboard"])
 

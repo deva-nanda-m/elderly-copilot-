@@ -6,12 +6,18 @@ import 'package:audioplayers/audioplayers.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter_tts/flutter_tts.dart';
 import 'package:http/http.dart' as http;
+import 'package:flutter/foundation.dart';
+import 'package:image_picker/image_picker.dart';
 import 'package:speech_to_text/speech_to_text.dart' as stt;
 
 import 'services/local_storage_service.dart';
 import 'services/medication_reminder_service.dart';
+import 'services/proactive_care_service.dart';
+import 'services/web_camera_service.dart';
 import 'screens/auth_screen.dart';
+import 'screens/emergency_sos_dialog.dart';
 import 'screens/medication_reminder_dialog.dart';
+import 'screens/profile_screen.dart';
 
 void main() {
   WidgetsFlutterBinding.ensureInitialized();
@@ -193,8 +199,9 @@ class _ElderCareHomeState extends State<ElderCareHome>
   static const String baseUrl = "http://127.0.0.1:8000";
   static const String chatUrl = "$baseUrl/chat";
 
+  String? _customElderName;
   String get elderId => widget.session['elder_id'] ?? 'elder_default';
-  String get elderName => widget.session['name'] ?? 'അപ്പൂപ്പൻ';
+  String get elderName => _customElderName ?? widget.session['name'] ?? 'അപ്പൂപ്പൻ';
   String get token => widget.session['token'] ?? '';
   late final String sessionId;
 
@@ -206,6 +213,247 @@ class _ElderCareHomeState extends State<ElderCareHome>
   bool hasEarlierMessages = true;
   String? offlineNotice;
   ChatMessage? pendingRetryMessage;
+
+  // ----------------------------------------------------------
+  // MEDICINE OCR & IMAGE SELECTION STATES
+  // ----------------------------------------------------------
+
+  Uint8List? _selectedImageBytes;
+  String? _selectedImageName;
+
+  @visibleForTesting
+  void setSelectedImageForTesting(Uint8List? bytes, String? name) {
+    setState(() {
+      _selectedImageBytes = bytes;
+      _selectedImageName = name;
+    });
+  }
+
+  @visibleForTesting
+  Uint8List? get selectedImageBytesForTesting => _selectedImageBytes;
+
+  void _clearSelectedImage() {
+    setState(() {
+      _selectedImageBytes = null;
+      _selectedImageName = null;
+    });
+  }
+
+  Future<void> _pickMedicineImage(ImageSource source) async {
+    // 1. Web Camera Viewfinder (Desktop/Chrome Web)
+    // On Chrome, image_picker defaults to <input type="file"> which opens the Windows file explorer.
+    // WebCameraService opens the browser webcam viewfinder directly using getUserMedia.
+    if (source == ImageSource.camera && kIsWeb) {
+      try {
+        final bytes = await WebCameraService.captureFromWebcam(context);
+        if (bytes == null) return; // User closed or cancelled
+
+        if (bytes.lengthInBytes > 10 * 1024 * 1024) {
+          if (mounted) {
+            ScaffoldMessenger.of(context).showSnackBar(
+              const SnackBar(
+                backgroundColor: Color(0xFFC62828),
+                content: Text(
+                  "ഫോട്ടോയുടെ വലിപ്പം കൂടുതലാണ് (പരമാവധി 10MB). ദയവായി മറ്റൊരു ചിത്രം തിരഞ്ഞെടുക്കുക.",
+                  style: TextStyle(fontSize: 14),
+                ),
+              ),
+            );
+          }
+          return;
+        }
+
+        if (mounted) {
+          setState(() {
+            _selectedImageBytes = bytes;
+            _selectedImageName =
+                "camera_capture_${DateTime.now().millisecondsSinceEpoch}.jpg";
+          });
+        }
+      } catch (e) {
+        debugPrint("Web camera capture error: $e");
+        if (mounted) {
+          ScaffoldMessenger.of(context).showSnackBar(
+            SnackBar(
+              backgroundColor: const Color(0xFFC62828),
+              content: Text(
+                e.toString().replaceAll("Exception: ", ""),
+                style: const TextStyle(fontSize: 14),
+              ),
+            ),
+          );
+        }
+      }
+      return;
+    }
+
+    // 2. Android Native Camera or Gallery Selection
+    try {
+      final picker = ImagePicker();
+      final pickedFile = await picker.pickImage(
+        source: source,
+        maxWidth: 1600,
+        maxHeight: 1600,
+        imageQuality: 85,
+      );
+      if (pickedFile == null) return;
+
+      final bytes = await pickedFile.readAsBytes();
+      if (bytes.lengthInBytes > 10 * 1024 * 1024) {
+        if (mounted) {
+          ScaffoldMessenger.of(context).showSnackBar(
+            const SnackBar(
+              backgroundColor: Color(0xFFC62828),
+              content: Text(
+                "ഫോട്ടോയുടെ വലിപ്പം കൂടുതലാണ് (പരമാവധി 10MB). ദയവായി മറ്റൊരു ചിത്രം തിരഞ്ഞെടുക്കുക.",
+                style: TextStyle(fontSize: 14),
+              ),
+            ),
+          );
+        }
+        return;
+      }
+
+      setState(() {
+        _selectedImageBytes = bytes;
+        _selectedImageName = pickedFile.name;
+      });
+    } catch (e) {
+      debugPrint("Image picker error: $e");
+      if (mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          const SnackBar(
+            backgroundColor: Color(0xFFC62828),
+            content: Text(
+              "ക്യാമറ അല്ലെങ്കിൽ ഫോട്ടോ അനുമതി ലഭ്യമായില്ല. ദയവായി അനുമതി നൽകുക.",
+              style: TextStyle(fontSize: 14),
+            ),
+          ),
+        );
+      }
+    }
+  }
+
+  Future<void> _sendOcrMedicineAnalysis({
+    required Uint8List imageBytes,
+    required String fileName,
+    required String questionText,
+  }) async {
+    final userQuestionDisplay = questionText.isNotEmpty
+        ? "📷 $questionText"
+        : "📷 ഈ മരുന്ന് ഏതാണ്? എന്തിനുള്ളതാണ്?";
+
+    final userMsgId = 'msg_${elderId}_${DateTime.now().millisecondsSinceEpoch}_u';
+    final userMsg = ChatMessage(
+      id: userMsgId,
+      elderId: elderId,
+      sessionId: sessionId,
+      text: userQuestionDisplay,
+      isUser: true,
+      timestamp: DateTime.now(),
+      syncStatus: 'pending',
+    );
+
+    await LocalStorageService.saveChatMessage(
+      id: userMsg.id,
+      elderId: userMsg.elderId,
+      sessionId: userMsg.sessionId,
+      role: 'user',
+      text: userMsg.text,
+      timestamp: userMsg.timestamp,
+      syncStatus: 'pending',
+    );
+
+    setState(() {
+      messages.add(userMsg);
+      isThinking = true;
+      _selectedImageBytes = null;
+      _selectedImageName = null;
+    });
+    messageController.clear();
+    scrollToBottom();
+
+    try {
+      final uri = Uri.parse("$baseUrl/api/ocr/analyze");
+      final request = http.MultipartRequest("POST", uri);
+      if (token.isNotEmpty) {
+        request.headers["Authorization"] = "Bearer $token";
+      }
+      request.fields["elder_id"] = elderId;
+      request.fields["session_id"] = sessionId;
+      if (questionText.isNotEmpty) {
+        request.fields["question"] = questionText;
+      }
+
+      request.files.add(
+        http.MultipartFile.fromBytes(
+          "file",
+          imageBytes,
+          filename: fileName.isNotEmpty ? fileName : "medicine.jpg",
+        ),
+      );
+
+      final streamedResponse =
+          await request.send().timeout(const Duration(seconds: 45));
+      final response = await http.Response.fromStream(streamedResponse);
+
+      if (response.statusCode == 200) {
+        final data = jsonDecode(utf8.decode(response.bodyBytes));
+        final rawReply = data["reply"] ?? data["response"] ?? data["text"] ?? "മരുന്നിന്റെ വിവരം ലഭ്യമായില്ല.";
+        final reply = _sanitizeResponseText(rawReply.toString());
+        final audioUrl = data["audio_url"] as String?;
+
+        final botMsgId = 'msg_${elderId}_${DateTime.now().millisecondsSinceEpoch}_b';
+        final botMsg = ChatMessage(
+          id: botMsgId,
+          elderId: elderId,
+          sessionId: sessionId,
+          text: reply,
+          isUser: false,
+          audioUrl: audioUrl,
+          timestamp: DateTime.now(),
+          syncStatus: 'synced',
+        );
+
+        await LocalStorageService.saveChatMessage(
+          id: botMsg.id,
+          elderId: botMsg.elderId,
+          sessionId: botMsg.sessionId,
+          role: 'model',
+          text: botMsg.text,
+          audioUrl: botMsg.audioUrl,
+          timestamp: botMsg.timestamp,
+          syncStatus: 'synced',
+        );
+
+        if (mounted) {
+          setState(() {
+            messages.add(botMsg);
+            isThinking = false;
+          });
+          scrollToBottom();
+          playSpeech(reply, audioUrl: audioUrl);
+        }
+      } else {
+        throw Exception("Server status ${response.statusCode}");
+      }
+    } catch (e) {
+      debugPrint("OCR upload failed: $e");
+      if (mounted) {
+        setState(() {
+          isThinking = false;
+          messages.add(
+            ChatMessage(
+              text:
+                  "ക്ഷമിക്കണം, മരുന്നിന്റെ ഫോട്ടോ പരിശോധിക്കാൻ കഴിഞ്ഞില്ല. ദയവായി വീണ്ടും ശ്രമിക്കാമോ?",
+              isUser: false,
+            ),
+          );
+        });
+        scrollToBottom();
+      }
+    }
+  }
 
   // ==========================================================
   // LOCAL HISTORY PERSISTENCE (SQLITE)
@@ -397,7 +645,7 @@ class _ElderCareHomeState extends State<ElderCareHome>
       });
     }
 
-    await MedicationReminderService.instance.rescheduleAllActiveReminders(elderId);
+    await MedicationReminderService.instance.rescheduleAllActiveReminders(elderId, baseUrl: baseUrl, token: token);
   }
 
   Future<void> _handleForegroundReminder(MedicationReminderItem reminder) async {
@@ -415,42 +663,13 @@ class _ElderCareHomeState extends State<ElderCareHome>
     }
 
     _isShowingMedicationDialog = true;
-    debugPrint("[MedicationReminder] Foreground reminder triggered for ${reminder.medicineName} (${reminder.dosage}) at ${reminder.scheduledTime}");
+    ProactiveCareService.instance.setActiveReminder(reminder);
+    debugPrint("[MedicationReminder] Foreground reminder triggered for ${reminder.medicineName} at ${reminder.scheduledTime}");
 
-    // Retrieve freshest prescription details and instructions from SQLite
-    String medicineName = reminder.medicineName;
-    String dosage = reminder.dosage;
-    String? instructions = reminder.instructions;
-
-    try {
-      final dbMeds = await LocalStorageService.getMedications(elderId);
-      final match = dbMeds.firstWhere(
-        (m) => m['id']?.toString() == reminder.medicationId,
-        orElse: () => <String, dynamic>{},
-      );
-      if (match.isNotEmpty) {
-        medicineName = match['name']?.toString() ?? medicineName;
-        dosage = match['dosage']?.toString() ?? dosage;
-        instructions = match['instructions']?.toString() ?? instructions;
-      }
-    } catch (e) {
-      debugPrint("[MedicationReminder] SQLite prescription lookup error: $e");
-    }
-
-    final updatedReminder = MedicationReminderItem(
-      medicationId: reminder.medicationId,
-      medicineName: medicineName,
-      dosage: dosage,
-      scheduledTime: reminder.scheduledTime,
-      instructions: instructions,
-      snoozeCount: reminder.snoozeCount,
-    );
-
-    final salutation = elderName.contains('അമ്മൂമ്മ') ? 'അമ്മൂമ്മാ' : 'അപ്പൂപ്പാ';
-    final instrText = (instructions != null && instructions.trim().isNotEmpty)
-        ? " (${instructions.trim()})"
-        : "";
-    final promptText = "$salutation, ഇപ്പോൾ $medicineName $dosage$instrText കഴിക്കാനുള്ള സമയമായി. മരുന്ന് കഴിച്ചോ?";
+    final promptText = reminder.malayalamPrompt;
+    final medSummary = reminder.medicines.length > 1
+        ? reminder.medicines.map((m) => m['medicine_name']).join(', ')
+        : "${reminder.medicineName} (${reminder.dosage})";
 
     // 1. High-contrast floating notification alert
     if (!mounted) return;
@@ -466,7 +685,7 @@ class _ElderCareHomeState extends State<ElderCareHome>
               const SizedBox(width: 12),
               Expanded(
                 child: Text(
-                  "💊 മരുന്ന് സമയം: $medicineName ($dosage)",
+                  "💊 മരുന്ന് സമയം: $medSummary",
                   style: const TextStyle(fontWeight: FontWeight.bold, fontSize: 16),
                 ),
               ),
@@ -484,19 +703,20 @@ class _ElderCareHomeState extends State<ElderCareHome>
       if (!mounted) return;
       await MedicationReminderModal.show(
         context: context,
-        reminder: updatedReminder,
+        reminder: reminder,
         isSpeaking: isSpeaking,
         onReplaySpeech: () {
           _speakReminderPrompt(promptText);
         },
         onResponseSelected: (response) async {
-          await _handleMedicationResponse(updatedReminder, response);
+          await _handleMedicationResponse(reminder, response);
         },
       );
     } catch (e) {
       debugPrint("[MedicationReminder] MedicationReminderModal show error: $e");
     } finally {
       _isShowingMedicationDialog = false;
+      ProactiveCareService.instance.markReminderDelivered(reminder.reminderId);
       Future.delayed(const Duration(milliseconds: 500), () {
         if (mounted) {
           MedicationReminderService.instance.processNextPendingReminder();
@@ -523,6 +743,7 @@ class _ElderCareHomeState extends State<ElderCareHome>
   }
 
   Future<void> _handleMedicationResponse(MedicationReminderItem reminder, String response) async {
+    ProactiveCareService.instance.clearActiveReminder();
     await MedicationReminderService.instance.recordAdherenceResponse(
       elderId: elderId,
       item: reminder,
@@ -883,6 +1104,23 @@ class _ElderCareHomeState extends State<ElderCareHome>
               };
 
               await LocalStorageService.saveSingleMedication(newMed);
+
+              // Upload to backend if token is available
+              if (token.isNotEmpty) {
+                try {
+                  await http.post(
+                    Uri.parse('$baseUrl/api/elders/$elderId/medications'),
+                    headers: {
+                      'Content-Type': 'application/json',
+                      'Authorization': 'Bearer $token',
+                    },
+                    body: jsonEncode(newMed),
+                  ).timeout(const Duration(seconds: 5));
+                } catch (e) {
+                  debugPrint('Remote add medication upload warning: $e');
+                }
+              }
+
               if (ctx.mounted) {
                 Navigator.of(ctx).pop();
               }
@@ -1077,6 +1315,7 @@ class _ElderCareHomeState extends State<ElderCareHome>
     setupAudioAndTTS();
     initSpeech();
     _initMedicationReminders();
+    _retryPendingEmergencyAlerts();
   }
 
   // ==========================================================
@@ -1311,10 +1550,31 @@ class _ElderCareHomeState extends State<ElderCareHome>
   // ==========================================================
 
   Future<void> sendMessage({ChatMessage? retryMsg}) async {
+    if (isThinking) return;
+
+    if (retryMsg == null && _selectedImageBytes != null) {
+      if (isListening) {
+        await speechToText.stop();
+        setState(() => isListening = false);
+      }
+      if (isSpeaking) {
+        await stopSpeaking();
+      }
+      final bytes = _selectedImageBytes!;
+      final name = _selectedImageName ?? "medicine.jpg";
+      final question = messageController.text.trim();
+      _sendOcrMedicineAnalysis(
+        imageBytes: bytes,
+        fileName: name,
+        questionText: question,
+      );
+      return;
+    }
+
     final text = retryMsg != null
         ? retryMsg.text
         : messageController.text.trim();
-    if (text.isEmpty || isThinking) return;
+    if (text.isEmpty) return;
 
     if (retryMsg == null) {
       // Stop speaking or listening if active
@@ -1368,6 +1628,44 @@ class _ElderCareHomeState extends State<ElderCareHome>
       });
     }
 
+    // Check if user input is an adherence acknowledgement to an active/due medication reminder
+    final proactiveAck = await ProactiveCareService.instance.processSpeechInput(
+      elderId: elderId,
+      userSpeech: text,
+      token: token,
+      baseUrl: baseUrl,
+    );
+
+    if (proactiveAck != null) {
+      final replyText = proactiveAck['response']?.toString() ?? "ശരി, ഞാൻ കുറിച്ചു വെച്ചിട്ടുണ്ട്.";
+      final assistantMsg = ChatMessage(
+        elderId: elderId,
+        sessionId: sessionId,
+        text: replyText,
+        isUser: false,
+        timestamp: DateTime.now(),
+        syncStatus: 'synced',
+      );
+      await LocalStorageService.saveChatMessage(
+        id: assistantMsg.id,
+        elderId: elderId,
+        sessionId: sessionId,
+        role: 'assistant',
+        text: replyText,
+        timestamp: assistantMsg.timestamp,
+        syncStatus: 'synced',
+      );
+      if (mounted) {
+        setState(() {
+          messages.add(assistantMsg);
+          isThinking = false;
+        });
+        scrollToBottom();
+        await playSpeech(replyText);
+      }
+      return;
+    }
+
     try {
       // 2. Strict conversation context for Gemini: current elder & session only
       final matching = messages
@@ -1398,8 +1696,9 @@ class _ElderCareHomeState extends State<ElderCareHome>
 
       if (response.statusCode == 200) {
         final data = jsonDecode(utf8.decode(response.bodyBytes));
-        final String reply = data["response"] ??
+        final String rawReply = data["response"] ??
             "ക്ഷമിക്കണം അപ്പൂപ്പാ, എനിക്ക് മറുപടി നൽകാൻ കഴിഞ്ഞില്ല.";
+        final String reply = _sanitizeResponseText(rawReply);
         final String? audioUrl = data["audio_url"];
         final String assistantMsgId = data["message_id"] ??
             'msg_${elderId}_${DateTime.now().millisecondsSinceEpoch}_a';
@@ -1481,8 +1780,20 @@ class _ElderCareHomeState extends State<ElderCareHome>
   // PLAY SPEECH (FIXED TTS ENGINE WITH RELIABLE FALLBACK)
   // ==========================================================
 
+  String _sanitizeResponseText(String text) {
+    if (text.isEmpty) return text;
+    var sanitized = text
+        .replaceAll(RegExp(r'<(?:thought|reasoning|internal|scratchpad)>.*?</(?:thought|reasoning|internal|scratchpad)>', dotAll: true, caseSensitive: false), '')
+        .replaceAll(RegExp(r'<(?:thought|reasoning|internal|scratchpad)>.*', dotAll: true, caseSensitive: false), '')
+        .replaceAll(RegExp(r'[^\n.!?]*?[-=]>\s*verified\.?\s*', caseSensitive: false), '')
+        .replaceAll(RegExp(r'[*_#`~>\[\]\(\)\{\}\\"\/]'), '')
+        .replaceAll(RegExp(r'\s+'), ' ')
+        .trim();
+    return sanitized.isNotEmpty ? sanitized : text;
+  }
+
   Future<void> playSpeech(String text, {String? audioUrl}) async {
-    final cleanText = text
+    final cleanText = _sanitizeResponseText(text)
         .replaceAll(RegExp(r'[*_#`~>\[\]\(\)\{\}\\"\/]'), '')
         .replaceAll(RegExp(r'\s+'), ' ')
         .trim();
@@ -1878,6 +2189,68 @@ class _ElderCareHomeState extends State<ElderCareHome>
   }
 
   // ==========================================================
+  // PROFILE NAVIGATION HANDLER
+  // ==========================================================
+
+  void _navigateToProfile() async {
+    await Navigator.of(context).push(
+      MaterialPageRoute(
+        builder: (ctx) => ProfileScreen(
+          session: widget.session,
+          baseUrl: baseUrl,
+          onProfileUpdated: () async {
+            final updated = await LocalStorageService.getActiveSession();
+            if (updated != null && mounted) {
+              setState(() {
+                _customElderName = updated['name'];
+              });
+            }
+          },
+        ),
+      ),
+    );
+    final updated = await LocalStorageService.getActiveSession();
+    if (updated != null && mounted) {
+      setState(() {
+        _customElderName = updated['name'];
+      });
+    }
+  }
+
+  // ==========================================================
+  // EMERGENCY SOS HANDLER
+  // ==========================================================
+
+  void _retryPendingEmergencyAlerts() async {
+    try {
+      final synced = await LocalStorageService.syncPendingEmergencyAlerts(baseUrl, token);
+      if (synced > 0) {
+        debugPrint("[EmergencySOS] Synchronized $synced pending offline emergency alerts");
+      }
+    } catch (e) {
+      debugPrint("[EmergencySOS] Background sync check notice: $e");
+    }
+  }
+
+  Future<void> _openEmergencySosDialog() async {
+    final profile = await LocalStorageService.getElderProfileLocally(elderId);
+    final cgName = profile['caregiver_name'] ?? widget.session['caregiver_name'];
+    final cgPhone = profile['caregiver_phone'] ?? widget.session['caregiver_phone'];
+
+    if (!mounted) return;
+    await EmergencySosDialog.show(
+      context,
+      elderId: elderId,
+      elderName: elderName,
+      token: token,
+      baseUrl: baseUrl,
+      caregiverName: cgName,
+      caregiverPhone: cgPhone,
+      onPlaySpeech: (text, {audioUrl}) => playSpeech(text, audioUrl: audioUrl),
+    );
+  }
+
+  // ==========================================================
   // BUILD UI
   // ==========================================================
 
@@ -1902,33 +2275,47 @@ class _ElderCareHomeState extends State<ElderCareHome>
               child: Row(
                 mainAxisAlignment: MainAxisAlignment.spaceBetween,
                 children: [
-                  Column(
-                    crossAxisAlignment: CrossAxisAlignment.start,
-                    children: [
-                      Text(
-                        elderName,
-                        style: const TextStyle(
-                          fontSize: 24,
-                          fontWeight: FontWeight.bold,
-                          color: Color(0xFF315D54),
-                        ),
+                  InkWell(
+                    onTap: _navigateToProfile,
+                    borderRadius: BorderRadius.circular(12),
+                    child: Padding(
+                      padding: const EdgeInsets.symmetric(horizontal: 4, vertical: 2),
+                      child: Column(
+                        crossAxisAlignment: CrossAxisAlignment.start,
+                        children: [
+                          Row(
+                            mainAxisSize: MainAxisSize.min,
+                            children: [
+                              Text(
+                                elderName,
+                                style: const TextStyle(
+                                  fontSize: 24,
+                                  fontWeight: FontWeight.bold,
+                                  color: Color(0xFF315D54),
+                                ),
+                              ),
+                              const SizedBox(width: 6),
+                              const Icon(Icons.arrow_forward_ios_rounded, size: 14, color: Color(0xFF71847E)),
+                            ],
+                          ),
+                          const SizedBox(height: 3),
+                          Text(
+                            widget.session['caregiver_linking_code'] != null &&
+                                    widget.session['caregiver_linking_code']!.isNotEmpty
+                                ? "കെയർ കോഡ്: ${widget.session['caregiver_linking_code']}"
+                                : "നിങ്ങളുടെ കൂട്ടുകാരൻ",
+                            style: const TextStyle(
+                              fontSize: 14,
+                              color: Color(0xFF71847E),
+                              fontWeight: FontWeight.w500,
+                            ),
+                          ),
+                        ],
                       ),
-                      const SizedBox(height: 3),
-                      Text(
-                        widget.session['caregiver_linking_code'] != null &&
-                                widget.session['caregiver_linking_code']!.isNotEmpty
-                            ? "കെയർ കോഡ്: ${widget.session['caregiver_linking_code']}"
-                            : "നിങ്ങളുടെ കൂട്ടുകാരൻ",
-                        style: const TextStyle(
-                          fontSize: 14,
-                          color: Color(0xFF71847E),
-                          fontWeight: FontWeight.w500,
-                        ),
-                      ),
-                    ],
+                    ),
                   ),
 
-                  // Status Indicator / Audio control / Logout
+                  // Status Indicator / Audio control / Profile / Medications / Chat / Logout
                   Row(
                     children: [
                       if (isSpeaking)
@@ -1940,6 +2327,47 @@ class _ElderCareHomeState extends State<ElderCareHome>
                             onPressed: stopSpeaking,
                           ),
                         ),
+                      Container(
+                        margin: const EdgeInsets.only(right: 8),
+                        decoration: BoxDecoration(
+                          color: const Color(0xFFFFEBEE),
+                          shape: BoxShape.circle,
+                          border: Border.all(color: const Color(0xFFEF9A9A)),
+                          boxShadow: [
+                            BoxShadow(
+                              color: const Color(0xFFD32F2F).withValues(alpha: 0.15),
+                              blurRadius: 8,
+                              offset: const Offset(0, 2),
+                            ),
+                          ],
+                        ),
+                        child: IconButton(
+                          key: const Key('header_sos_button'),
+                          icon: const Icon(Icons.emergency_rounded, color: Color(0xFFD32F2F)),
+                          tooltip: "SOS സഹായം (Emergency)",
+                          onPressed: _openEmergencySosDialog,
+                        ),
+                      ),
+                      Container(
+                        margin: const EdgeInsets.only(right: 8),
+                        decoration: BoxDecoration(
+                          color: Colors.white,
+                          shape: BoxShape.circle,
+                          boxShadow: [
+                            BoxShadow(
+                              color: Colors.black.withValues(alpha: 0.05),
+                              blurRadius: 10,
+                              offset: const Offset(0, 4),
+                            ),
+                          ],
+                        ),
+                        child: IconButton(
+                          key: const Key('profile_button'),
+                          icon: const Icon(Icons.person_rounded, color: Color(0xFF00796B)),
+                          tooltip: "പ്രൊഫൈൽ (Profile)",
+                          onPressed: _navigateToProfile,
+                        ),
+                      ),
                       Container(
                         margin: const EdgeInsets.only(right: 8),
                         decoration: BoxDecoration(
@@ -2019,6 +2447,58 @@ class _ElderCareHomeState extends State<ElderCareHome>
                     ],
                   ),
                 ],
+              ),
+            ),
+
+            // ------------------------------------------------
+            // LARGE HIGH-VISIBILITY EMERGENCY SOS ACTION BUTTON
+            // ------------------------------------------------
+            Padding(
+              padding: const EdgeInsets.symmetric(horizontal: 24, vertical: 4),
+              child: Container(
+                width: double.infinity,
+                decoration: BoxDecoration(
+                  gradient: const LinearGradient(
+                    colors: [Color(0xFFE53935), Color(0xFFC62828)],
+                    begin: Alignment.centerLeft,
+                    end: Alignment.centerRight,
+                  ),
+                  borderRadius: BorderRadius.circular(20),
+                  boxShadow: [
+                    BoxShadow(
+                      color: const Color(0xFFD32F2F).withValues(alpha: 0.35),
+                      blurRadius: 10,
+                      offset: const Offset(0, 4),
+                    ),
+                  ],
+                ),
+                child: Material(
+                  color: Colors.transparent,
+                  child: InkWell(
+                    key: const Key('home_sos_button'),
+                    onTap: _openEmergencySosDialog,
+                    borderRadius: BorderRadius.circular(20),
+                    child: const Padding(
+                      padding: EdgeInsets.symmetric(horizontal: 20, vertical: 12),
+                      child: Row(
+                        mainAxisAlignment: MainAxisAlignment.center,
+                        children: [
+                          Icon(Icons.emergency_rounded, color: Colors.white, size: 28),
+                          SizedBox(width: 10),
+                          Text(
+                            "അടിയന്തര സഹായം (EMERGENCY SOS)",
+                            style: TextStyle(
+                              color: Colors.white,
+                              fontWeight: FontWeight.bold,
+                              fontSize: 16,
+                              letterSpacing: 0.5,
+                            ),
+                          ),
+                        ],
+                      ),
+                    ),
+                  ),
+                ),
               ),
             ),
 
@@ -2275,10 +2755,91 @@ class _ElderCareHomeState extends State<ElderCareHome>
                 ),
               ),
 
-            const SizedBox(height: 14),
+            // ------------------------------------------------
+            // MEDICINE IMAGE PREVIEW BANNER (RETAKE, REPLACE, CANCEL)
+            // ------------------------------------------------
+            if (_selectedImageBytes != null)
+              Padding(
+                padding: const EdgeInsets.symmetric(horizontal: 18, vertical: 6),
+                child: Container(
+                  key: const Key('image_preview_banner'),
+                  padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 8),
+                  decoration: BoxDecoration(
+                    color: Colors.white,
+                    borderRadius: BorderRadius.circular(16),
+                    border: Border.all(color: const Color(0xFF72B8A7), width: 1.5),
+                    boxShadow: [
+                      BoxShadow(
+                        color: Colors.black.withValues(alpha: 0.05),
+                        blurRadius: 8,
+                        offset: const Offset(0, 3),
+                      ),
+                    ],
+                  ),
+                  child: Row(
+                    children: [
+                      ClipRRect(
+                        borderRadius: BorderRadius.circular(8),
+                        child: Image.memory(
+                          _selectedImageBytes!,
+                          width: 48,
+                          height: 48,
+                          fit: BoxFit.cover,
+                        ),
+                      ),
+                      const SizedBox(width: 10),
+                      Expanded(
+                        child: Column(
+                          crossAxisAlignment: CrossAxisAlignment.start,
+                          mainAxisSize: MainAxisSize.min,
+                          children: [
+                            const Text(
+                              "മരുന്നിന്റെ ഫോട്ടോ തിരഞ്ഞെടുത്തു",
+                              style: TextStyle(
+                                fontSize: 13,
+                                fontWeight: FontWeight.bold,
+                                color: Color(0xFF1E3833),
+                              ),
+                            ),
+                            Text(
+                              _selectedImageName ?? "ചിത്രം തയ്യാറാണ്",
+                              style: const TextStyle(
+                                fontSize: 11,
+                                color: Color(0xFF60756F),
+                              ),
+                              maxLines: 1,
+                              overflow: TextOverflow.ellipsis,
+                            ),
+                          ],
+                        ),
+                      ),
+                      IconButton(
+                        key: const Key('retake_button'),
+                        icon: const Icon(Icons.refresh_rounded, color: Color(0xFF00796B), size: 22),
+                        tooltip: "വീണ്ടും എടുക്കുക (Retake)",
+                        onPressed: () => _pickMedicineImage(ImageSource.camera),
+                      ),
+                      IconButton(
+                        key: const Key('replace_button'),
+                        icon: const Icon(Icons.image_outlined, color: Color(0xFF00796B), size: 22),
+                        tooltip: "മാറ്റുക (Replace)",
+                        onPressed: () => _pickMedicineImage(ImageSource.gallery),
+                      ),
+                      IconButton(
+                        key: const Key('cancel_image_button'),
+                        icon: const Icon(Icons.close_rounded, color: Color(0xFFD32F2F), size: 22),
+                        tooltip: "റദ്ദാക്കുക (Cancel)",
+                        onPressed: _clearSelectedImage,
+                      ),
+                    ],
+                  ),
+                ),
+              ),
+
+            const SizedBox(height: 10),
 
             // ------------------------------------------------
-            // BOTTOM BAR: VOICE SPEAKING BUTTON + TEXT INPUT
+            // BOTTOM BAR: VOICE BUTTON + CAMERA/GALLERY + INPUT + SEND
             // ------------------------------------------------
             Padding(
               padding: const EdgeInsets.fromLTRB(18, 0, 18, 18),
@@ -2316,9 +2877,9 @@ class _ElderCareHomeState extends State<ElderCareHome>
                     ),
                   ),
 
-                  const SizedBox(width: 10),
+                  const SizedBox(width: 8),
 
-                  // Text input container
+                  // Text input container with Camera & Gallery action buttons
                   Expanded(
                     child: Container(
                       decoration: BoxDecoration(
@@ -2332,31 +2893,61 @@ class _ElderCareHomeState extends State<ElderCareHome>
                           ),
                         ],
                       ),
-                      child: TextField(
-                        controller: messageController,
-                        textInputAction: TextInputAction.send,
-                        onSubmitted: (_) => sendMessage(),
-                        style: const TextStyle(fontSize: 16),
-                        decoration: InputDecoration(
-                          hintText: isListening
-                              ? "കേൾക്കുന്നു..."
-                              : "എന്തെങ്കിലും പറയൂ അല്ലെങ്കിൽ എഴുതൂ...",
-                          hintStyle: TextStyle(
-                            color: isListening
-                                ? const Color(0xFFE53935)
-                                : Colors.black38,
+                      child: Row(
+                        children: [
+                          const SizedBox(width: 4),
+                          IconButton(
+                            key: const Key('camera_button'),
+                            icon: const Icon(
+                              Icons.camera_alt_rounded,
+                              color: Color(0xFF4D8F80),
+                              size: 22,
+                            ),
+                            tooltip: "ക്യാമറ (Camera)",
+                            onPressed: () => _pickMedicineImage(ImageSource.camera),
                           ),
-                          border: InputBorder.none,
-                          contentPadding: const EdgeInsets.symmetric(
-                            horizontal: 20,
-                            vertical: 15,
+                          IconButton(
+                            key: const Key('gallery_button'),
+                            icon: const Icon(
+                              Icons.photo_library_rounded,
+                              color: Color(0xFF4D8F80),
+                              size: 22,
+                            ),
+                            tooltip: "ചിത്രങ്ങൾ (Gallery)",
+                            onPressed: () => _pickMedicineImage(ImageSource.gallery),
                           ),
-                        ),
+                          Expanded(
+                            child: TextField(
+                              controller: messageController,
+                              textInputAction: TextInputAction.send,
+                              onSubmitted: (_) => sendMessage(),
+                              style: const TextStyle(fontSize: 16),
+                              decoration: InputDecoration(
+                                hintText: isListening
+                                    ? "കേൾക്കുന്നു..."
+                                    : (_selectedImageBytes != null
+                                        ? "മരുന്നിനെക്കുറിച്ച് ചോദിക്കൂ..."
+                                        : "എന്തെങ്കിലും പറയൂ അല്ലെങ്കിൽ എഴുതൂ..."),
+                                hintStyle: TextStyle(
+                                  color: isListening
+                                      ? const Color(0xFFE53935)
+                                      : Colors.black38,
+                                ),
+                                border: InputBorder.none,
+                                contentPadding: const EdgeInsets.symmetric(
+                                  horizontal: 6,
+                                  vertical: 14,
+                                ),
+                              ),
+                            ),
+                          ),
+                          const SizedBox(width: 6),
+                        ],
                       ),
                     ),
                   ),
 
-                  const SizedBox(width: 10),
+                  const SizedBox(width: 8),
 
                   // Send / Stop button
                   GestureDetector(

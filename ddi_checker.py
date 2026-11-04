@@ -1,5 +1,14 @@
 import re
-from database import get_connection
+import sqlite3
+from pathlib import Path
+
+DB_PATH = Path(__file__).resolve().parent / "database" / "ddi.db"
+
+
+def get_connection():
+    conn = sqlite3.connect(DB_PATH)
+    conn.row_factory = sqlite3.Row
+    return conn
 
 
 ALIASES = {
@@ -12,17 +21,13 @@ ALIASES = {
 
 def normalize_medicine_name(name):
     """
-    Basic normalization for the prototype.
-    A production system should use a validated medicine dictionary
-    and should not silently guess an uncertain OCR result.
+    Basic normalization for medicine names.
+    Removes common strength expressions for simple matching.
     """
     name = name.lower().strip()
     name = re.sub(r"\s+", " ", name)
-
-    # Remove common strength expressions for simple matching.
     name = re.sub(r"\b\d+(\.\d+)?\s*(mg|mcg|g|ml)\b", "", name)
     name = re.sub(r"\s+", " ", name).strip()
-
     return ALIASES.get(name, name)
 
 
@@ -31,7 +36,6 @@ def find_interaction(drug1, drug2):
     b = normalize_medicine_name(drug2)
 
     conn = get_connection()
-
     row = conn.execute("""
         SELECT *
         FROM drug_interactions
@@ -41,17 +45,14 @@ def find_interaction(drug1, drug2):
             (LOWER(drug_a) = ? AND LOWER(drug_b) = ?)
         LIMIT 1
     """, (a, b, b, a)).fetchone()
-
     conn.close()
     return row
 
 
 def check_interactions(new_medicine, existing_medicines):
     results = []
-
     for medicine in existing_medicines:
         interaction = find_interaction(new_medicine, medicine)
-
         if interaction:
             results.append(dict(interaction))
 

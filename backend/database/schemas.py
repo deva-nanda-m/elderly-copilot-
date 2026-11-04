@@ -26,12 +26,46 @@ class PreferredLanguage(str, Enum):
     MIXED = "mixed"
 
 
+class Gender(str, Enum):
+    MALE = "male"
+    FEMALE = "female"
+    OTHER = "other"
+    PREFER_NOT_TO_SAY = "prefer_not_to_say"
+
+
 class ElderProfileBase(BaseModel):
     name: str = Field(..., min_length=1, max_length=100, description="Full or display name of the elder")
     login_identifier: str = Field(..., min_length=3, max_length=50, description="Username or phone number")
     preferred_language: PreferredLanguage = Field(default=PreferredLanguage.MALAYALAM)
+    gender: Optional[str] = Field(default=None, description="'male', 'female', 'other', 'prefer_not_to_say', or None if unset")
+    date_of_birth: Optional[str] = Field(default=None, description="YYYY-MM-DD or date string")
+    age: Optional[int] = Field(default=None, ge=0, le=140, description="Calculated or stated age")
+    phone_number: Optional[str] = Field(default=None, description="Primary contact phone number")
+    address: Optional[str] = Field(default=None, description="Residential or care home address")
     emergency_contact: Optional[str] = Field(default=None, description="Optional primary emergency phone number")
     caregiver_name: Optional[str] = Field(default=None, description="Name of the linked caregiver if known")
+    caregiver_relationship: Optional[str] = Field(default=None, description="Relationship of caregiver to elder")
+    caregiver_phone: Optional[str] = Field(default=None, description="Contact phone of the caregiver")
+    caregiver_email: Optional[str] = Field(default=None, description="Contact email of the caregiver")
+
+
+class ElderProfileUpdateRequest(BaseModel):
+    name: Optional[str] = Field(default=None, min_length=1, max_length=100)
+    gender: Optional[str] = Field(default=None, description="'male', 'female', 'other', 'prefer_not_to_say', or empty to clear")
+    date_of_birth: Optional[str] = None
+    age: Optional[int] = Field(default=None, ge=0, le=140)
+    phone_number: Optional[str] = None
+    preferred_language: Optional[PreferredLanguage] = None
+    address: Optional[str] = None
+    emergency_contact: Optional[str] = None
+
+
+class CaregiverDetailsUpdateRequest(BaseModel):
+    caregiver_name: Optional[str] = Field(default=None, max_length=100)
+    caregiver_relationship: Optional[str] = Field(default=None, max_length=100)
+    caregiver_phone: Optional[str] = Field(default=None, max_length=30)
+    caregiver_email: Optional[str] = Field(default=None, max_length=100)
+    emergency_contact: Optional[str] = Field(default=None, max_length=30)
 
 
 class ElderSignupRequest(ElderProfileBase):
@@ -160,6 +194,61 @@ class MedicationLog(BaseModel):
     timestamp: str = Field(default_factory=lambda: datetime.now(timezone.utc).isoformat())
 
 
+class DeliveryStatus(str, Enum):
+    PENDING = "pending"
+    DELIVERED = "delivered"
+    FAILED = "failed"
+
+
+class AdherenceStatus(str, Enum):
+    NOT_ACKNOWLEDGED = "not_acknowledged"
+    TAKEN = "taken"
+    NOT_TAKEN = "not_taken"
+    POSTPONED = "postponed"
+    UNKNOWN = "unknown"
+
+
+class MedicationReminderHistoryItem(BaseModel):
+    reminder_id: str
+    user_id: str
+    medication_id: str
+    medicine_name: str
+    dosage: str
+    scheduled_datetime: str
+    notification_delivered_at: Optional[str] = None
+    acknowledged_at: Optional[str] = None
+    reminder_message: str
+    delivery_status: str = Field(default="pending", description="'pending', 'delivered', 'failed'")
+    adherence_status: str = Field(default="not_acknowledged", description="'not_acknowledged', 'taken', 'not_taken', 'postponed', 'unknown'")
+    created_at: str = Field(default_factory=lambda: datetime.now(timezone.utc).isoformat())
+    updated_at: str = Field(default_factory=lambda: datetime.now(timezone.utc).isoformat())
+
+
+class CreateReminderRequest(BaseModel):
+    reminder_id: Optional[str] = None
+    user_id: str
+    medication_id: str
+    medicine_name: str
+    dosage: str
+    scheduled_datetime: str
+    reminder_message: Optional[str] = None
+    delivery_status: str = "pending"
+
+
+class AcknowledgeReminderRequest(BaseModel):
+    adherence_status: str = Field(..., description="'taken', 'not_taken', 'postponed'")
+    acknowledged_at: Optional[str] = None
+    notes: Optional[str] = None
+
+
+class GenerateReminderMessageRequest(BaseModel):
+    medicine_name: Optional[str] = "മരുന്ന്"
+    dosage: Optional[str] = ""
+    scheduled_time: str
+    elder_salutation: Optional[str] = "അമ്മേ"
+    medicines: Optional[List[Dict[str, Any]]] = None
+
+
 # ==============================================================================
 # 5. HEALTH DIARY ENTRIES
 # ==============================================================================
@@ -199,6 +288,9 @@ class SyncActionType(str, Enum):
     LOG_MEDICATION = "log_medication"
     LOG_HEALTH_DIARY = "log_health_diary"
     UPDATE_PROFILE = "update_profile"
+    UPDATE_CAREGIVER = "update_caregiver"
+    LOG_REMINDER_HISTORY = "log_reminder_history"
+    ACKNOWLEDGE_REMINDER = "acknowledge_reminder"
 
 
 class SyncOperation(BaseModel):
@@ -322,4 +414,54 @@ class CaregiverCopilotChatRequest(BaseModel):
     elder_id: str
     message: str
     history: Optional[List[Dict[str, str]]] = None
+
+
+# ==============================================================================
+# 6. EMERGENCY SOS ALERTS
+# ==============================================================================
+
+class EmergencyAlertStatus(str, Enum):
+    ACTIVE = "active"
+    ACKNOWLEDGED = "acknowledged"
+    RESOLVED = "resolved"
+    CANCELLED = "cancelled"
+
+
+class EmergencyLocation(BaseModel):
+    latitude: Optional[float] = None
+    longitude: Optional[float] = None
+    address: Optional[str] = None
+    accuracy: Optional[float] = None
+
+
+class EmergencyAlertCreate(BaseModel):
+    elder_id: Optional[str] = None
+    location: Optional[EmergencyLocation] = None
+    notes: Optional[str] = None
+    client_timestamp: Optional[str] = None
+
+
+class EmergencyAlert(BaseModel):
+    id: str
+    elder_id: str
+    elder_name: str
+    status: EmergencyAlertStatus = EmergencyAlertStatus.ACTIVE
+    timestamp: str
+    location: Optional[EmergencyLocation] = None
+    emergency_contact: Optional[str] = None
+    caregiver_name: Optional[str] = None
+    caregiver_phone: Optional[str] = None
+    notes: Optional[str] = None
+    acknowledged_by: Optional[str] = None
+    acknowledged_at: Optional[str] = None
+    resolved_by: Optional[str] = None
+    resolved_at: Optional[str] = None
+
+
+class EmergencyAlertAcknowledgeRequest(BaseModel):
+    notes: Optional[str] = None
+
+
+class EmergencyAlertResolveRequest(BaseModel):
+    resolution_notes: Optional[str] = None
 

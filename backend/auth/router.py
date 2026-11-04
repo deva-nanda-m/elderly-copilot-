@@ -9,31 +9,76 @@ Exposes endpoints for:
 - POST /api/sync (Offline queue synchronization)
 """
 
+import sys
+from pathlib import Path
 from datetime import datetime, timezone
 from fastapi import APIRouter, HTTPException, Depends, status
 from typing import Optional, List
 
-from database.schemas import (
-    ElderSignupRequest,
-    ElderLoginRequest,
-    AuthTokenResponse,
-    ElderProfile,
-    ElderInDB,
-    SyncBatchRequest,
-    SyncBatchResponse,
-    ChatMessageRecord,
-    Medicine,
-    MedicationLog,
-)
-from database.mongodb import get_central_db
-from .security import (
-    hash_password,
-    verify_password,
-    generate_caregiver_linking_code,
-    generate_elder_id,
-    create_access_token,
-    get_current_elder_id,
-)
+backend_dir = str(Path(__file__).resolve().parent.parent)
+project_root = str(Path(__file__).resolve().parent.parent.parent)
+for p in [backend_dir, project_root]:
+    if p not in sys.path:
+        sys.path.insert(0, p)
+
+try:
+    from backend.database.schemas import (
+        ElderSignupRequest,
+        ElderLoginRequest,
+        AuthTokenResponse,
+        ElderProfile,
+        ElderInDB,
+        ElderProfileUpdateRequest,
+        CaregiverDetailsUpdateRequest,
+        SyncBatchRequest,
+        SyncBatchResponse,
+        ChatMessageRecord,
+        Medicine,
+        MedicationLog,
+    )
+    from backend.database.mongodb import get_central_db
+    from backend.auth.security import (
+        hash_password,
+        verify_password,
+        generate_caregiver_linking_code,
+        generate_elder_id,
+        create_access_token,
+        get_current_elder_id,
+    )
+except (ImportError, ModuleNotFoundError):
+    from backend.database.schemas import (
+        ElderSignupRequest,
+        ElderLoginRequest,
+        AuthTokenResponse,
+        ElderProfile,
+        ElderInDB,
+        ElderProfileUpdateRequest,
+        CaregiverDetailsUpdateRequest,
+        SyncBatchRequest,
+        SyncBatchResponse,
+        ChatMessageRecord,
+        Medicine,
+        MedicationLog,
+    )
+    from backend.database.mongodb import get_central_db
+    try:
+        from auth.security import (
+            hash_password,
+            verify_password,
+            generate_caregiver_linking_code,
+            generate_elder_id,
+            create_access_token,
+            get_current_elder_id,
+        )
+    except (ImportError, ModuleNotFoundError):
+        from .security import (
+            hash_password,
+            verify_password,
+            generate_caregiver_linking_code,
+            generate_elder_id,
+            create_access_token,
+            get_current_elder_id,
+        )
 
 router = APIRouter(prefix="/api", tags=["Authentication & Elder Profiles"])
 
@@ -69,8 +114,16 @@ async def signup(payload: ElderSignupRequest):
         hashed_password=hashed_pw,
         name=payload.name.strip(),
         preferred_language=payload.preferred_language,
+        gender=payload.gender,
+        date_of_birth=payload.date_of_birth,
+        age=payload.age,
+        phone_number=payload.phone_number,
+        address=payload.address,
         emergency_contact=payload.emergency_contact,
         caregiver_name=payload.caregiver_name,
+        caregiver_relationship=payload.caregiver_relationship,
+        caregiver_phone=payload.caregiver_phone,
+        caregiver_email=payload.caregiver_email,
         caregiver_linking_code=linking_code,
     )
 
@@ -197,6 +250,112 @@ async def get_elder_profile(
             detail="Elder profile not found.",
         )
     return profile
+
+
+@router.put(
+    "/auth/profile",
+    response_model=ElderProfile,
+    summary="Update current elder profile",
+    description="Updates profile details for the currently authenticated elder account.",
+)
+async def update_current_elder_profile(
+    payload: ElderProfileUpdateRequest,
+    current_elder_id: str = Depends(get_current_elder_id),
+):
+    db = get_central_db()
+    existing = db.get_elder_by_id(current_elder_id)
+    if not existing:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="Elder profile not found.",
+        )
+
+    raw_dict = payload.model_dump(exclude_unset=True)
+    updates = {k: v for k, v in raw_dict.items() if v is not None}
+    if "gender" in raw_dict:
+        val = raw_dict["gender"]
+        if val is None or str(val).strip().lower() in ["", "none", "unset", "null"]:
+            updates["gender"] = None
+        elif str(val).strip().lower() in ["male", "female", "other", "prefer_not_to_say"]:
+            updates["gender"] = str(val).strip().lower()
+        else:
+            raise HTTPException(
+                status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+                detail=f"Invalid gender '{val}'. Allowed values: 'male', 'female', 'other', 'prefer_not_to_say', or empty.",
+            )
+
+    updated = db.update_elder_profile(current_elder_id, updates)
+    return updated
+
+
+@router.put(
+    "/auth/caregiver",
+    response_model=ElderProfile,
+    summary="Update current elder's linked caregiver details",
+    description="Updates the caregiver contact information associated with the authenticated elder.",
+)
+async def update_current_elder_caregiver(
+    payload: CaregiverDetailsUpdateRequest,
+    current_elder_id: str = Depends(get_current_elder_id),
+):
+    db = get_central_db()
+    existing = db.get_elder_by_id(current_elder_id)
+    if not existing:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="Elder profile not found.",
+        )
+
+    updates = {k: v for k, v in payload.model_dump().items() if v is not None}
+    if payload.caregiver_email and payload.caregiver_email.strip():
+        email = payload.caregiver_email.strip()
+        if "@" not in email or "." not in email:
+            raise HTTPException(
+                status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+                detail="Invalid email format for caregiver email.",
+            )
+        updates["caregiver_email"] = email
+
+    updated = db.update_elder_caregiver(current_elder_id, updates)
+    return updated
+
+
+@router.put(
+    "/elders/{elder_id}/profile",
+    response_model=ElderProfile,
+    summary="Update elder profile by ID",
+    description="Updates an elder profile ensuring the authenticated caller matches the elder_id.",
+)
+async def update_elder_profile_by_id(
+    elder_id: str,
+    payload: ElderProfileUpdateRequest,
+    current_elder_id: str = Depends(get_current_elder_id),
+):
+    if current_elder_id != elder_id:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Access forbidden: cannot modify another elder's profile.",
+        )
+    return await update_current_elder_profile(payload, current_elder_id)
+
+
+@router.put(
+    "/elders/{elder_id}/caregiver",
+    response_model=ElderProfile,
+    summary="Update elder caregiver details by ID",
+    description="Updates elder's linked caregiver details ensuring caller matches elder_id.",
+)
+async def update_elder_caregiver_by_id(
+    elder_id: str,
+    payload: CaregiverDetailsUpdateRequest,
+    current_elder_id: str = Depends(get_current_elder_id),
+):
+    if current_elder_id != elder_id:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Access forbidden: cannot modify another elder's caregiver details.",
+        )
+    return await update_current_elder_caregiver(payload, current_elder_id)
 
 
 @router.post(

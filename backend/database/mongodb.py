@@ -25,12 +25,18 @@ from .schemas import (
     ConversationSession,
     Medicine,
     MedicationLog,
+    MedicationReminderHistoryItem,
+    DeliveryStatus,
+    AdherenceStatus,
     HealthDiaryEntry,
     CareCheckinRecord,
     SyncOperation,
     SyncBatchResponse,
     CaregiverInDB,
     CaregiverProfile,
+    EmergencyAlert,
+    EmergencyAlertStatus,
+    EmergencyLocation,
 )
 
 logger = logging.getLogger(__name__)
@@ -89,9 +95,33 @@ class CentralDatabase:
                     caregiver_linking_code TEXT UNIQUE NOT NULL,
                     created_at TEXT NOT NULL,
                     updated_at TEXT NOT NULL,
-                    is_active INTEGER NOT NULL DEFAULT 1
+                    is_active INTEGER NOT NULL DEFAULT 1,
+                    gender TEXT,
+                    date_of_birth TEXT,
+                    age INTEGER,
+                    phone_number TEXT,
+                    address TEXT,
+                    caregiver_relationship TEXT,
+                    caregiver_phone TEXT,
+                    caregiver_email TEXT
                 );
             """)
+
+            # Auto-migrate elder columns if elders table existed prior
+            for col, col_type in [
+                ("gender", "TEXT"),
+                ("date_of_birth", "TEXT"),
+                ("age", "INTEGER"),
+                ("phone_number", "TEXT"),
+                ("address", "TEXT"),
+                ("caregiver_relationship", "TEXT"),
+                ("caregiver_phone", "TEXT"),
+                ("caregiver_email", "TEXT"),
+            ]:
+                try:
+                    conn.execute(f"ALTER TABLE elders ADD COLUMN {col} {col_type};")
+                except sqlite3.OperationalError:
+                    pass
             conn.execute("""
                 CREATE TABLE IF NOT EXISTS chat_messages (
                     id TEXT PRIMARY KEY,
@@ -194,6 +224,49 @@ class CentralDatabase:
                     FOREIGN KEY (elder_id) REFERENCES elders(elder_id)
                 );
             """)
+            conn.execute("""
+                CREATE TABLE IF NOT EXISTS emergency_alerts (
+                    id TEXT PRIMARY KEY,
+                    elder_id TEXT NOT NULL,
+                    elder_name TEXT NOT NULL,
+                    status TEXT NOT NULL DEFAULT 'active',
+                    timestamp TEXT NOT NULL,
+                    location_latitude REAL,
+                    location_longitude REAL,
+                    location_address TEXT,
+                    location_accuracy REAL,
+                    emergency_contact TEXT,
+                    caregiver_name TEXT,
+                    caregiver_phone TEXT,
+                    notes TEXT,
+                    acknowledged_by TEXT,
+                    acknowledged_at TEXT,
+                    resolved_by TEXT,
+                    resolved_at TEXT,
+                    FOREIGN KEY (elder_id) REFERENCES elders(elder_id)
+                );
+            """)
+            conn.execute("CREATE INDEX IF NOT EXISTS idx_emergency_alerts_elder ON emergency_alerts(elder_id, status);")
+            conn.execute("CREATE INDEX IF NOT EXISTS idx_emergency_alerts_status ON emergency_alerts(status);")
+            conn.execute("""
+                CREATE TABLE IF NOT EXISTS medication_reminder_history (
+                    reminder_id TEXT PRIMARY KEY,
+                    user_id TEXT NOT NULL,
+                    medication_id TEXT NOT NULL,
+                    medicine_name TEXT NOT NULL,
+                    dosage TEXT NOT NULL,
+                    scheduled_datetime TEXT NOT NULL,
+                    notification_delivered_at TEXT,
+                    acknowledged_at TEXT,
+                    reminder_message TEXT NOT NULL,
+                    delivery_status TEXT NOT NULL DEFAULT 'pending',
+                    adherence_status TEXT NOT NULL DEFAULT 'not_acknowledged',
+                    created_at TEXT NOT NULL,
+                    updated_at TEXT NOT NULL,
+                    FOREIGN KEY (user_id) REFERENCES elders(elder_id)
+                );
+            """)
+            conn.execute("CREATE INDEX IF NOT EXISTS idx_rem_hist_user_time ON medication_reminder_history(user_id, scheduled_datetime);")
             conn.commit()
 
     # ==========================================================================
@@ -212,8 +285,10 @@ class CentralDatabase:
             conn.execute("""
                 INSERT OR REPLACE INTO elders 
                 (elder_id, login_identifier, hashed_password, name, preferred_language,
-                 emergency_contact, caregiver_name, caregiver_linking_code, created_at, updated_at, is_active)
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                 emergency_contact, caregiver_name, caregiver_linking_code, created_at, updated_at, is_active,
+                 gender, date_of_birth, age, phone_number, address,
+                 caregiver_relationship, caregiver_phone, caregiver_email)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             """, (
                 elder.elder_id,
                 elder.login_identifier.strip().lower(),
@@ -226,6 +301,14 @@ class CentralDatabase:
                 elder.created_at,
                 elder.updated_at,
                 1 if elder.is_active else 0,
+                elder.gender,
+                elder.date_of_birth,
+                elder.age,
+                elder.phone_number,
+                elder.address,
+                elder.caregiver_relationship,
+                elder.caregiver_phone,
+                elder.caregiver_email,
             ))
             conn.commit()
 
@@ -236,11 +319,95 @@ class CentralDatabase:
             preferred_language=elder.preferred_language,
             emergency_contact=elder.emergency_contact,
             caregiver_name=elder.caregiver_name,
+            caregiver_relationship=elder.caregiver_relationship,
+            caregiver_phone=elder.caregiver_phone,
+            caregiver_email=elder.caregiver_email,
             caregiver_linking_code=elder.caregiver_linking_code,
+            gender=elder.gender,
+            date_of_birth=elder.date_of_birth,
+            age=elder.age,
+            phone_number=elder.phone_number,
+            address=elder.address,
             created_at=elder.created_at,
             updated_at=elder.updated_at,
             is_active=elder.is_active,
         )
+
+    def update_elder_profile(self, elder_id: str, updates: Dict[str, Any], conn: Optional[sqlite3.Connection] = None) -> Optional[ElderProfile]:
+        """Updates profile details for the given authenticated elder."""
+        now = datetime.now(timezone.utc).isoformat()
+        clean_updates = dict(updates)
+        clean_updates["updated_at"] = now
+
+        # Convert enum to value if present
+        if "preferred_language" in clean_updates and hasattr(clean_updates["preferred_language"], "value"):
+            clean_updates["preferred_language"] = clean_updates["preferred_language"].value
+
+        # Normalize gender: allow explicit None or "" to clear/unset
+        if "gender" in clean_updates:
+            g = clean_updates["gender"]
+            if g is None or str(g).strip() == "" or str(g).lower() == "none":
+                clean_updates["gender"] = None
+            else:
+                clean_updates["gender"] = str(g).strip().lower()
+
+        # Update MongoDB if active
+        if self.using_mongo and self.mongo_db is not None:
+            self.mongo_db.elders.update_one({"elder_id": elder_id}, {"$set": clean_updates})
+
+        # Update SQLite mirror
+        allowed_cols = [
+            "name", "preferred_language", "gender", "date_of_birth", "age",
+            "phone_number", "address", "emergency_contact", "updated_at"
+        ]
+        set_clauses = []
+        params = []
+        for k in allowed_cols:
+            if k in clean_updates:
+                set_clauses.append(f"{k} = ?")
+                params.append(clean_updates[k])
+
+        if set_clauses:
+            params.append(elder_id)
+            if conn is not None:
+                conn.execute(f"UPDATE elders SET {', '.join(set_clauses)} WHERE elder_id = ?", tuple(params))
+            else:
+                with sqlite3.connect(str(self.sqlite_path), timeout=15.0) as local_conn:
+                    local_conn.execute(f"UPDATE elders SET {', '.join(set_clauses)} WHERE elder_id = ?", tuple(params))
+                    local_conn.commit()
+
+        return self.get_elder_by_id(elder_id)
+
+    def update_elder_caregiver(self, elder_id: str, updates: Dict[str, Any], conn: Optional[sqlite3.Connection] = None) -> Optional[ElderProfile]:
+        """Updates linked caregiver contact details on the elder's record."""
+        now = datetime.now(timezone.utc).isoformat()
+        clean_updates = dict(updates)
+        clean_updates["updated_at"] = now
+
+        if self.using_mongo and self.mongo_db is not None:
+            self.mongo_db.elders.update_one({"elder_id": elder_id}, {"$set": clean_updates})
+
+        allowed_cols = [
+            "caregiver_name", "caregiver_relationship", "caregiver_phone",
+            "caregiver_email", "emergency_contact", "updated_at"
+        ]
+        set_clauses = []
+        params = []
+        for k in allowed_cols:
+            if k in clean_updates:
+                set_clauses.append(f"{k} = ?")
+                params.append(clean_updates[k])
+
+        if set_clauses:
+            params.append(elder_id)
+            if conn is not None:
+                conn.execute(f"UPDATE elders SET {', '.join(set_clauses)} WHERE elder_id = ?", tuple(params))
+            else:
+                with sqlite3.connect(str(self.sqlite_path), timeout=15.0) as local_conn:
+                    local_conn.execute(f"UPDATE elders SET {', '.join(set_clauses)} WHERE elder_id = ?", tuple(params))
+                    local_conn.commit()
+
+        return self.get_elder_by_id(elder_id)
 
     def get_elder_by_identifier(self, login_identifier: str) -> Optional[ElderInDB]:
         """Retrieves an elder by username or phone number (for login)."""
@@ -531,6 +698,40 @@ class CentralDatabase:
                             op.client_timestamp,
                         ))
 
+                    elif op.action.value == "update_profile":
+                        self.update_elder_profile(elder_id, op.data, conn=conn)
+
+                    elif op.action.value == "update_caregiver":
+                        self.update_elder_caregiver(elder_id, op.data, conn=conn)
+
+                    elif op.action.value == "log_reminder_history":
+                        data = op.data
+                        item = MedicationReminderHistoryItem(
+                            reminder_id=op.entity_id,
+                            user_id=elder_id,
+                            medication_id=data.get("medication_id", "unknown"),
+                            medicine_name=data.get("medicine_name", "Medicine"),
+                            dosage=data.get("dosage", ""),
+                            scheduled_datetime=data.get("scheduled_datetime", now_iso),
+                            notification_delivered_at=data.get("notification_delivered_at"),
+                            acknowledged_at=data.get("acknowledged_at"),
+                            reminder_message=data.get("reminder_message", ""),
+                            delivery_status=data.get("delivery_status", "pending"),
+                            adherence_status=data.get("adherence_status", "not_acknowledged"),
+                            created_at=data.get("created_at", now_iso),
+                            updated_at=now_iso,
+                        )
+                        self.save_reminder_history(item)
+
+                    elif op.action.value == "acknowledge_reminder":
+                        data = op.data
+                        self.acknowledge_reminder_history(
+                            reminder_id=op.entity_id,
+                            adherence_status=data.get("adherence_status", "taken"),
+                            ack_at=data.get("acknowledged_at", now_iso),
+                            notes=data.get("notes"),
+                        )
+
                     # 4. Audit log the processed operation
                     conn.execute("""
                         INSERT INTO sync_audit (operation_id, elder_id, action, entity_id, client_timestamp, server_timestamp)
@@ -794,6 +995,333 @@ class CentralDatabase:
             cursor = conn.execute("DELETE FROM reminders WHERE id = ? AND elder_id = ?", (reminder_id, elder_id))
             conn.commit()
             return cursor.rowcount > 0
+
+    # ==========================================================================
+    # MEDICATION REMINDER HISTORY
+    # ==========================================================================
+
+    def save_reminder_history(self, item: MedicationReminderHistoryItem):
+        """Saves or updates a medication reminder history record."""
+        if self.using_mongo and self.mongo_db is not None:
+            self.mongo_db.medication_reminder_history.replace_one(
+                {"reminder_id": item.reminder_id},
+                item.model_dump(),
+                upsert=True
+            )
+
+        with sqlite3.connect(str(self.sqlite_path), timeout=15.0) as conn:
+            conn.execute("""
+                INSERT OR REPLACE INTO medication_reminder_history
+                (reminder_id, user_id, medication_id, medicine_name, dosage, scheduled_datetime,
+                 notification_delivered_at, acknowledged_at, reminder_message, delivery_status,
+                 adherence_status, created_at, updated_at)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """, (
+                item.reminder_id,
+                item.user_id,
+                item.medication_id,
+                item.medicine_name,
+                item.dosage,
+                item.scheduled_datetime,
+                item.notification_delivered_at,
+                item.acknowledged_at,
+                item.reminder_message,
+                item.delivery_status,
+                item.adherence_status,
+                item.created_at,
+                item.updated_at,
+            ))
+            conn.commit()
+
+    def get_reminder_history(self, user_id: str, limit: int = 50) -> List[MedicationReminderHistoryItem]:
+        """Retrieves medication reminder history records for a user/elder ordered by scheduled_datetime desc."""
+        if self.using_mongo and self.mongo_db is not None:
+            docs = list(self.mongo_db.medication_reminder_history.find({"user_id": user_id}).sort("scheduled_datetime", -1).limit(limit))
+            res = []
+            for d in docs:
+                d.pop("_id", None)
+                res.append(MedicationReminderHistoryItem(**d))
+            return res
+
+        with sqlite3.connect(str(self.sqlite_path), timeout=15.0) as conn:
+            conn.row_factory = sqlite3.Row
+            cursor = conn.execute("""
+                SELECT * FROM medication_reminder_history
+                WHERE user_id = ?
+                ORDER BY scheduled_datetime DESC
+                LIMIT ?
+            """, (user_id, limit))
+            res = []
+            for r in cursor.fetchall():
+                res.append(MedicationReminderHistoryItem(**dict(r)))
+            return res
+
+    def get_reminder_history_by_id(self, reminder_id: str) -> Optional[MedicationReminderHistoryItem]:
+        """Retrieves a single reminder history item by reminder_id."""
+        if self.using_mongo and self.mongo_db is not None:
+            doc = self.mongo_db.medication_reminder_history.find_one({"reminder_id": reminder_id})
+            if doc:
+                doc.pop("_id", None)
+                return MedicationReminderHistoryItem(**doc)
+            return None
+
+        with sqlite3.connect(str(self.sqlite_path), timeout=15.0) as conn:
+            conn.row_factory = sqlite3.Row
+            cursor = conn.execute("""
+                SELECT * FROM medication_reminder_history
+                WHERE reminder_id = ?
+            """, (reminder_id,))
+            row = cursor.fetchone()
+            if not row:
+                return None
+            return MedicationReminderHistoryItem(**dict(row))
+
+    def update_reminder_delivery_status(
+        self,
+        reminder_id: str,
+        status: Optional[str] = None,
+        delivered_at: Optional[str] = None,
+        delivery_status: Optional[str] = None,
+    ) -> bool:
+        """Updates delivery status of a reminder instance."""
+        new_status = delivery_status or status or "delivered"
+        now_iso = delivered_at or datetime.now(timezone.utc).isoformat()
+        if self.using_mongo and self.mongo_db is not None:
+            self.mongo_db.medication_reminder_history.update_one(
+                {"reminder_id": reminder_id},
+                {"$set": {"delivery_status": new_status, "notification_delivered_at": now_iso, "updated_at": now_iso}}
+            )
+
+        with sqlite3.connect(str(self.sqlite_path), timeout=15.0) as conn:
+            conn.execute("""
+                UPDATE medication_reminder_history
+                SET delivery_status = ?, notification_delivered_at = ?, updated_at = ?
+                WHERE reminder_id = ?
+            """, (new_status, now_iso, now_iso, reminder_id))
+            conn.commit()
+        return True
+
+    def acknowledge_reminder_history(
+        self,
+        reminder_id: str,
+        adherence_status: str,
+        ack_at: Optional[str] = None,
+        notes: Optional[str] = None,
+    ) -> Optional[MedicationReminderHistoryItem]:
+        """Updates adherence response of a reminder and records in medication logs."""
+        now_iso = ack_at or datetime.now(timezone.utc).isoformat()
+        existing = self.get_reminder_history_by_id(reminder_id)
+        if not existing:
+            return None
+
+        updated_item = MedicationReminderHistoryItem(
+            reminder_id=existing.reminder_id,
+            user_id=existing.user_id,
+            medication_id=existing.medication_id,
+            medicine_name=existing.medicine_name,
+            dosage=existing.dosage,
+            scheduled_datetime=existing.scheduled_datetime,
+            notification_delivered_at=existing.notification_delivered_at or now_iso,
+            acknowledged_at=now_iso,
+            reminder_message=existing.reminder_message,
+            delivery_status=existing.delivery_status if existing.delivery_status != "pending" else "delivered",
+            adherence_status=adherence_status,
+            created_at=existing.created_at,
+            updated_at=now_iso,
+        )
+        self.save_reminder_history(updated_item)
+
+        # Also append/record in medication_logs table for caregiver tracking
+        log_id = f"log_{existing.user_id}_{int(datetime.now(timezone.utc).timestamp()*1000)}"
+        med_log = MedicationLog(
+            id=log_id,
+            elder_id=existing.user_id,
+            medicine_id=existing.medication_id,
+            medicine_name=existing.medicine_name,
+            scheduled_time=existing.scheduled_datetime,
+            taken_status=adherence_status,
+            taken_at=now_iso if adherence_status == "taken" else None,
+            notes=notes or f"Reminder {reminder_id} acknowledged as {adherence_status}",
+            timestamp=now_iso,
+        )
+        self.save_medication_log(med_log)
+        return updated_item
+
+    # ==========================================================================
+    # EMERGENCY SOS ALERTS
+    # ==========================================================================
+
+    def _row_to_emergency_alert(self, r: sqlite3.Row) -> EmergencyAlert:
+        d = dict(r)
+        loc = None
+        lat = d.pop("location_latitude", None)
+        lon = d.pop("location_longitude", None)
+        addr = d.pop("location_address", None)
+        acc = d.pop("location_accuracy", None)
+        if lat is not None or lon is not None or addr is not None:
+            loc = EmergencyLocation(latitude=lat, longitude=lon, address=addr, accuracy=acc)
+        d["location"] = loc
+        return EmergencyAlert(**d)
+
+    def save_emergency_alert(self, alert: EmergencyAlert) -> EmergencyAlert:
+        """Saves an emergency alert to SQLite and MongoDB."""
+        if self.using_mongo and self.mongo_db is not None:
+            self.mongo_db.emergency_alerts.replace_one({"id": alert.id}, alert.model_dump(), upsert=True)
+
+        lat = alert.location.latitude if alert.location else None
+        lon = alert.location.longitude if alert.location else None
+        addr = alert.location.address if alert.location else None
+        acc = alert.location.accuracy if alert.location else None
+
+        with sqlite3.connect(str(self.sqlite_path), timeout=15.0) as conn:
+            conn.execute("""
+                INSERT OR REPLACE INTO emergency_alerts
+                (id, elder_id, elder_name, status, timestamp, location_latitude, location_longitude, location_address,
+                 location_accuracy, emergency_contact, caregiver_name, caregiver_phone, notes,
+                 acknowledged_by, acknowledged_at, resolved_by, resolved_at)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """, (
+                alert.id,
+                alert.elder_id,
+                alert.elder_name,
+                alert.status.value if hasattr(alert.status, "value") else str(alert.status),
+                alert.timestamp,
+                lat,
+                lon,
+                addr,
+                acc,
+                alert.emergency_contact,
+                alert.caregiver_name,
+                alert.caregiver_phone,
+                alert.notes,
+                alert.acknowledged_by,
+                alert.acknowledged_at,
+                alert.resolved_by,
+                alert.resolved_at,
+            ))
+            conn.commit()
+        return alert
+
+    def get_emergency_alert(self, alert_id: str) -> Optional[EmergencyAlert]:
+        """Retrieves an emergency alert by ID."""
+        if self.using_mongo and self.mongo_db is not None:
+            doc = self.mongo_db.emergency_alerts.find_one({"id": alert_id})
+            if doc:
+                doc.pop("_id", None)
+                return EmergencyAlert(**doc)
+
+        with sqlite3.connect(str(self.sqlite_path), timeout=15.0) as conn:
+            conn.row_factory = sqlite3.Row
+            cursor = conn.execute("SELECT * FROM emergency_alerts WHERE id = ?", (alert_id,))
+            row = cursor.fetchone()
+            if row:
+                return self._row_to_emergency_alert(row)
+        return None
+
+    def get_active_emergency_alert_for_elder(self, elder_id: str, cooldown_seconds: int = 60) -> Optional[EmergencyAlert]:
+        """Returns the most recent active or acknowledged emergency alert for an elder within cooldown window."""
+        with sqlite3.connect(str(self.sqlite_path), timeout=15.0) as conn:
+            conn.row_factory = sqlite3.Row
+            cursor = conn.execute("""
+                SELECT * FROM emergency_alerts
+                WHERE elder_id = ? AND status IN ('active', 'acknowledged')
+                ORDER BY timestamp DESC
+                LIMIT 1
+            """, (elder_id,))
+            row = cursor.fetchone()
+            if not row:
+                return None
+            alert = self._row_to_emergency_alert(row)
+            try:
+                alert_time = datetime.fromisoformat(alert.timestamp.replace("Z", "+00:00"))
+                now = datetime.now(timezone.utc)
+                diff = (now - alert_time).total_seconds()
+                if 0 <= diff <= cooldown_seconds:
+                    return alert
+            except Exception:
+                pass
+            return None
+
+    def list_emergency_alerts_for_elder(self, elder_id: str, limit: int = 20) -> List[EmergencyAlert]:
+        """Lists emergency alerts for a specific elder ordered by newest first."""
+        with sqlite3.connect(str(self.sqlite_path), timeout=15.0) as conn:
+            conn.row_factory = sqlite3.Row
+            cursor = conn.execute("""
+                SELECT * FROM emergency_alerts
+                WHERE elder_id = ?
+                ORDER BY timestamp DESC
+                LIMIT ?
+            """, (elder_id, limit))
+            return [self._row_to_emergency_alert(r) for r in cursor.fetchall()]
+
+    def list_emergency_alerts_for_caregiver(self, caregiver_id: str, status: Optional[str] = None, limit: int = 50) -> List[EmergencyAlert]:
+        """Lists emergency alerts for all elders linked to this caregiver."""
+        elders = self.get_elders_for_caregiver(caregiver_id)
+        if not elders:
+            return []
+        elder_ids = [e.elder_id for e in elders]
+        placeholders = ",".join(["?"] * len(elder_ids))
+        query = f"SELECT * FROM emergency_alerts WHERE elder_id IN ({placeholders})"
+        params = list(elder_ids)
+        if status:
+            query += " AND status = ?"
+            params.append(status)
+        query += " ORDER BY timestamp DESC LIMIT ?"
+        params.append(limit)
+
+        with sqlite3.connect(str(self.sqlite_path), timeout=15.0) as conn:
+            conn.row_factory = sqlite3.Row
+            cursor = conn.execute(query, params)
+            return [self._row_to_emergency_alert(r) for r in cursor.fetchall()]
+
+    def update_emergency_alert_status(self, alert_id: str, status: str, user_name: str = "", notes: Optional[str] = None) -> Optional[EmergencyAlert]:
+        """Updates alert status to 'acknowledged', 'resolved', or 'cancelled'."""
+        alert = self.get_emergency_alert(alert_id)
+        if not alert:
+            return None
+        now_iso = datetime.now(timezone.utc).isoformat()
+        ack_by = alert.acknowledged_by
+        ack_at = alert.acknowledged_at
+        res_by = alert.resolved_by
+        res_at = alert.resolved_at
+        cur_notes = alert.notes or ""
+
+        if status == "acknowledged":
+            ack_by = user_name or "Caregiver"
+            ack_at = now_iso
+            if notes:
+                cur_notes = f"{cur_notes}\n[Ack Note]: {notes}".strip()
+        elif status == "resolved":
+            res_by = user_name or "Caregiver"
+            res_at = now_iso
+            if notes:
+                cur_notes = f"{cur_notes}\n[Resolution]: {notes}".strip()
+        elif status == "cancelled":
+            if notes:
+                cur_notes = f"{cur_notes}\n[Cancelled]: {notes}".strip()
+
+        with sqlite3.connect(str(self.sqlite_path), timeout=15.0) as conn:
+            conn.execute("""
+                UPDATE emergency_alerts
+                SET status = ?, notes = ?, acknowledged_by = ?, acknowledged_at = ?, resolved_by = ?, resolved_at = ?
+                WHERE id = ?
+            """, (status, cur_notes, ack_by, ack_at, res_by, res_at, alert_id))
+            conn.commit()
+
+        if self.using_mongo and self.mongo_db is not None:
+            self.mongo_db.emergency_alerts.update_one(
+                {"id": alert_id},
+                {"$set": {
+                    "status": status,
+                    "notes": cur_notes,
+                    "acknowledged_by": ack_by,
+                    "acknowledged_at": ack_at,
+                    "resolved_by": res_by,
+                    "resolved_at": res_at,
+                }}
+            )
+
+        return self.get_emergency_alert(alert_id)
 
 
 _global_central_db: Optional[CentralDatabase] = None

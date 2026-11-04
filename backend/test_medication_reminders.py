@@ -21,7 +21,7 @@ if CURRENT_DIR not in sys.path:
 
 from fastapi.testclient import TestClient
 from main import app
-from database.mongodb import get_central_db
+from backend.database.mongodb import get_central_db
 
 
 class TestMedicationRemindersBackend(unittest.TestCase):

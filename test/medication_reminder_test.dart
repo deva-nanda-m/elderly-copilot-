@@ -5,6 +5,7 @@ import 'package:shared_preferences/shared_preferences.dart';
 import 'package:sqflite_common_ffi/sqflite_ffi.dart';
 import 'package:elderly_conv_copilot/services/local_storage_service.dart';
 import 'package:elderly_conv_copilot/services/medication_reminder_service.dart';
+import 'package:elderly_conv_copilot/services/proactive_care_service.dart';
 import 'package:elderly_conv_copilot/screens/medication_reminder_dialog.dart';
 
 void main() {
@@ -223,7 +224,7 @@ void main() {
 
       service.isConversationBusy = () => isHostBusy;
 
-      const testReminder = MedicationReminderItem(
+      final testReminder = MedicationReminderItem(
         medicationId: 'med_test_01',
         medicineName: 'Metformin',
         dosage: '500 mg',
@@ -246,7 +247,7 @@ void main() {
       receivedDirect = null;
       isHostBusy = true; // Bot is speaking or user is talking
 
-      const busyReminder = MedicationReminderItem(
+      final busyReminder = MedicationReminderItem(
         medicationId: 'med_test_02',
         medicineName: 'Amlodipine',
         dosage: '5 mg',
@@ -270,7 +271,7 @@ void main() {
     });
 
     testWidgets('6. Accessible Senior-Friendly Medication Reminder Modal UI & Buttons', (tester) async {
-      const reminder = MedicationReminderItem(
+      final reminder = MedicationReminderItem(
         medicationId: 'med_test_03',
         medicineName: 'Metformin',
         dosage: '500 mg (1 ഗുളിക)',
@@ -324,6 +325,43 @@ void main() {
       await tester.tap(find.byKey(const ValueKey('btn_med_taken')));
       await tester.pump();
       expect(selectedAction, equals('taken'));
+    });
+
+    testWidgets('6b. Responsive Screen Constraint Verification (No bottom overflow on Android/Chrome)', (tester) async {
+      tester.view.physicalSize = const Size(380, 480);
+      tester.view.devicePixelRatio = 1.0;
+      addTearDown(() {
+        tester.view.resetPhysicalSize();
+        tester.view.resetDevicePixelRatio();
+      });
+
+      final reminder = MedicationReminderItem(
+        medicationId: 'test_rem_overflow',
+        medicineName: 'Amlodipine',
+        dosage: '5 mg',
+        scheduledTime: '09:00 AM',
+        instructions: 'രാവിലെ ഭക്ഷണത്തിന് ശേഷം കഴിക്കുക',
+      );
+
+      await tester.pumpWidget(
+        MaterialApp(
+          home: Scaffold(
+            body: MedicationReminderModal(
+              reminder: reminder,
+              onReplaySpeech: () {},
+              onResponseSelected: (_) {},
+            ),
+          ),
+        ),
+      );
+
+      await tester.pumpAndSettle();
+
+      expect(tester.takeException(), isNull);
+      expect(find.text('Amlodipine'), findsOneWidget);
+      expect(find.byKey(const ValueKey('btn_med_taken')), findsOneWidget);
+      expect(find.byKey(const ValueKey('btn_med_snooze')), findsOneWidget);
+      expect(find.byKey(const ValueKey('btn_med_skipped')), findsOneWidget);
     });
 
     test('7. Time Parsing & Future Occurrence Calculation (Timezone Zoned Scheduling)', () {
@@ -429,6 +467,123 @@ void main() {
       expect(dispatchCount, equals(1)); // Single dispatch, no double firing!
 
       await sub.cancel();
+    });
+
+    test('10. Reminder History Table Persistence, Delivery Tracking & Adherence', () async {
+      const remId = 'rem_hist_test_001';
+
+      // 1. Save pending reminder history
+      await LocalStorageService.saveReminderHistoryItem(
+        reminderId: remId,
+        userId: elderId,
+        medicationId: 'med_metformin_500',
+        medicineName: 'Metformin',
+        dosage: '500 mg',
+        scheduledDatetime: '2026-11-03T08:00:00+05:30',
+        reminderMessage: 'അമ്മേ, ഇപ്പോൾ Metformin 500 mg കഴിക്കേണ്ട സമയമായി.',
+        deliveryStatus: 'pending',
+        adherenceStatus: 'not_acknowledged',
+      );
+
+      var history = await LocalStorageService.getReminderHistory(elderId);
+      expect(history.length, greaterThanOrEqualTo(1));
+      final rec = history.firstWhere((h) => h['reminder_id'] == remId);
+      expect(rec['delivery_status'], equals('pending'));
+      expect(rec['adherence_status'], equals('not_acknowledged'));
+
+      // 2. Mark delivered
+      await LocalStorageService.updateReminderDeliveryStatus(remId, 'delivered');
+      history = await LocalStorageService.getReminderHistory(elderId);
+      final recDelivered = history.firstWhere((h) => h['reminder_id'] == remId);
+      expect(recDelivered['delivery_status'], equals('delivered'));
+      // Delivery must NOT be marked as taken!
+      expect(recDelivered['adherence_status'], equals('not_acknowledged'));
+
+      // 3. User acknowledges taking the medicine
+      await LocalStorageService.acknowledgeReminderHistoryItem(
+        remId,
+        'taken',
+        notes: 'Confirmed by voice response',
+      );
+      history = await LocalStorageService.getReminderHistory(elderId);
+      final recAck = history.firstWhere((h) => h['reminder_id'] == remId);
+      expect(recAck['adherence_status'], equals('taken'));
+      expect(recAck['acknowledged_at'], isNotNull);
+    });
+
+    test('11. Multi-Medicine Grouping for Simultaneous Medication Schedules', () {
+      final multiReminder = MedicationReminderItem(
+        reminderId: 'rem_multi_test_01',
+        userId: elderId,
+        scheduledTime: '08:00 AM',
+        medicines: [
+          {'medication_id': 'med_1', 'medicine_name': 'Metformin', 'dosage': '500mg'},
+          {'medication_id': 'med_2', 'medicine_name': 'Aspirin', 'dosage': '75mg'},
+        ],
+      );
+
+      expect(multiReminder.medicines.length, equals(2));
+      expect(multiReminder.allMedicineNames, containsAll(['Metformin', 'Aspirin']));
+      // Backward compatibility getters
+      expect(multiReminder.medicineName, equals('Metformin'));
+      expect(multiReminder.dosage, equals('500mg'));
+
+      // Malayalam prompt must mention all medicines and preserved dosages
+      final prompt = multiReminder.malayalamPrompt;
+      expect(prompt, contains('Metformin (500mg)'));
+      expect(prompt, contains('Aspirin (75mg)'));
+    });
+
+    test('12. Proactive Care Service: Medication Priority & Health Checkin Suppression', () async {
+      final proactive = ProactiveCareService.instance;
+      proactive.clearActiveReminder();
+
+      // When no reminder is active or due, health checkin is permitted
+      final canCheckinInitial = await proactive.canInitiateHealthCheckin(elderId);
+      expect(canCheckinInitial, isTrue);
+
+      // When a medication reminder is actively delivering
+      final activeReminder = MedicationReminderItem(
+        medicationId: 'med_active_check',
+        medicineName: 'Amlodipine',
+        dosage: '5mg',
+        scheduledTime: '08:00 AM',
+      );
+      proactive.setActiveReminder(activeReminder);
+
+      expect(proactive.isMedicationReminderDelivering, isTrue);
+      // Health checkin must be strictly SUPPRESSED
+      final canCheckinBusy = await proactive.canInitiateHealthCheckin(elderId);
+      expect(canCheckinBusy, isFalse);
+
+      // Once delivered, cooldown still suppresses ordinary checkins
+      proactive.markReminderDelivered(activeReminder.reminderId);
+      expect(proactive.isMedicationReminderDelivering, isFalse);
+      final canCheckinCooldown = await proactive.canInitiateHealthCheckin(elderId);
+      expect(canCheckinCooldown, isFalse);
+
+      proactive.clearActiveReminder();
+    });
+
+    test('13. Proactive Care Service: Conversational Voice Adherence Intent Parsing', () {
+      // 1. Taken variants
+      expect(ProactiveCareService.detectAdherenceIntent('ഞാൻ മരുന്ന് കഴിച്ചു'), equals('taken'));
+      expect(ProactiveCareService.detectAdherenceIntent('അതെ കഴിച്ചിട്ടുണ്ട്'), equals('taken'));
+      expect(ProactiveCareService.detectAdherenceIntent('യെസ് എടുത്തു'), equals('taken'));
+      expect(ProactiveCareService.detectAdherenceIntent('വിഴുങ്ങി'), equals('taken'));
+
+      // 2. Not taken variants
+      expect(ProactiveCareService.detectAdherenceIntent('ഇല്ല ഞാൻ കഴിച്ചില്ല'), equals('not_taken'));
+      expect(ProactiveCareService.detectAdherenceIntent('മറന്നുപോയി'), equals('not_taken'));
+      expect(ProactiveCareService.detectAdherenceIntent('എടുത്തില്ല'), equals('not_taken'));
+
+      // 3. Postpone / Remind Later variants
+      expect(ProactiveCareService.detectAdherenceIntent('പിന്നീട് കഴിക്കാം'), equals('snoozed'));
+      expect(ProactiveCareService.detectAdherenceIntent('10 മിനിറ്റ് കഴിഞ്ഞ്'), equals('snoozed'));
+      expect(ProactiveCareService.detectAdherenceIntent('കുറച്ചു കഴിഞ്ഞ് ഓർമ്മിപ്പിക്കൂ'), equals('snoozed'));
+
+      // 4. Irrelevant general conversation
+      expect(ProactiveCareService.detectAdherenceIntent('ഇന്ന് നല്ല മഴയുണ്ട്'), isNull);
     });
   });
 }

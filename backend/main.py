@@ -7,7 +7,7 @@ import hashlib
 import httpx
 from typing import Optional
 
-from datetime import datetime, timezone
+from datetime import datetime, timezone, timedelta
 from dotenv import load_dotenv
 from fastapi import FastAPI, HTTPException, Query, Response, status, BackgroundTasks
 from fastapi.middleware.cors import CORSMiddleware
@@ -29,6 +29,23 @@ try:
     from auth import auth_router
     from caregiver.router import router as caregiver_router
     from database import get_central_db, ChatMessageRecord, MessageRole
+    from modules.ocr.router import (
+        router as ocr_router,
+        active_ocr_contexts,
+        detect_medicine_intent,
+        match_prescribed_medicines,
+        match_medicine_query,
+        serialize_prescribed_record,
+        normalize_med_token,
+        build_malayalam_ocr_response,
+        check_interactions,
+        translate_meal_relation_to_malayalam,
+        format_schedule_timing_malayalam,
+        detect_unprescribed_medicine_in_query,
+        build_unprescribed_precautionary_statement,
+    )
+    from emergency import emergency_router
+    from medications.router import router as medications_router
 except ImportError:
     from backend.sentiment import (
         sentiment_router,
@@ -39,6 +56,23 @@ except ImportError:
     from backend.auth import auth_router
     from backend.caregiver.router import router as caregiver_router
     from backend.database import get_central_db, ChatMessageRecord, MessageRole
+    from backend.modules.ocr.router import (
+        router as ocr_router,
+        active_ocr_contexts,
+        detect_medicine_intent,
+        match_prescribed_medicines,
+        match_medicine_query,
+        serialize_prescribed_record,
+        normalize_med_token,
+        build_malayalam_ocr_response,
+        check_interactions,
+        translate_meal_relation_to_malayalam,
+        format_schedule_timing_malayalam,
+        detect_unprescribed_medicine_in_query,
+        build_unprescribed_precautionary_statement,
+    )
+    from backend.emergency import emergency_router
+    from backend.medications.router import router as medications_router
 
 # ---------------------------------------------------------
 # LOAD ENVIRONMENT VARIABLES
@@ -103,6 +137,15 @@ app.include_router(auth_router)
 # Mount caregiver router
 app.include_router(caregiver_router)
 
+# Mount OCR medicine identification router
+app.include_router(ocr_router)
+
+# Mount Emergency SOS router
+app.include_router(emergency_router)
+
+# Mount Medications & Proactive Reminders router
+app.include_router(medications_router)
+
 # Mount caregiver web dashboard static files
 dashboard_dir = Path(__file__).resolve().parent.parent / "caregiver-dashboard"
 if dashboard_dir.exists():
@@ -159,6 +202,8 @@ LANGUAGE & CONVERSATION:
 - Keep responses warm, comforting, and concise: provide between 2 and 4 sentences, and strictly never exceed 5 sentences in total.
 - Ensure all sentences are logically connected and make complete sense together.
 - Always conclude every sentence and thought cleanly with terminal punctuation (. or ?). Never leave a sentence unfinished or cut off mid-sentence.
+- Strictly output ONLY the final spoken conversational dialogue for the elder.
+- Do NOT output any internal thoughts, chain-of-thought, reasoning steps, rule reflections, or verification checks (such as 'Verified', 'Check:', or 'asterisks -> Verified').
 - Forgive regional Malayalam accents, colloquial phrases, and minor speech-to-text transcript errors naturally without questioning or confusing the elder.
 - Do NOT use markdown asterisks (*, **), bullet points, hashtags (#), or emojis in your responses, as every word will be read aloud through speech synthesis.
 
@@ -172,17 +217,229 @@ Always remain loving, respectful, cheerful, and caring. You are their sweet litt
 """
 
 
+def _build_personalized_system_prompt(elder_id: str) -> tuple[str, str, str]:
+    """
+    Builds customized system instruction using the verified elder profile.
+    Returns: (system_prompt, dynamic_ack_text, fallback_text)
+    """
+    try:
+        db = get_central_db()
+        elder = db.get_elder_by_id(elder_id) if elder_id else None
+    except Exception:
+        elder = None
+
+    if not elder:
+        sys_prompt = SYSTEM_PROMPT + (
+            "\n\nELDER PROFILE CONTEXT:\n"
+            "- Gender: Unspecified.\n"
+            "- CRITICAL: Do NOT assume gender. Do NOT address the elder by their personal name. Use respectful gender-neutral forms of address ('നിങ്ങൾ', 'പ്രിയപ്പെട്ടവരേ')."
+        )
+        return sys_prompt, "തീർച്ചയായും, ഞാൻ ഇത് ഓർത്തു വെച്ചിട്ടുണ്ട്.", "സുഖമാണോ? ഞാൻ ഇവിടെയുണ്ടല്ലോ, എന്താണ് വിശേഷം?"
+
+    gender = (elder.gender or "").strip().lower()
+    lang = elder.preferred_language.value if hasattr(elder.preferred_language, "value") else str(elder.preferred_language or "ml")
+
+    if gender == "male":
+        gender_guidance = (
+            "- Gender: Male.\n"
+            "- Address the elder with immense love as 'അപ്പൂപ്പാ' (Appooppaa) or 'മുത്തശ്ശാ'.\n"
+            "- CRITICAL RULE: Under NO circumstances should you call or address the elder by their personal name. Do NOT mention their personal name."
+        )
+        ack_text = "തീർച്ചയായും അപ്പൂപ്പാ, ഞാൻ ഇത് ഓർത്തു വെച്ചിട്ടുണ്ട്."
+        fallback_text = "സുഖമാണോ അപ്പൂപ്പാ? ഞാൻ ഇവിടെയുണ്ടല്ലോ, എന്താണ് വിശേഷം?"
+    elif gender == "female":
+        gender_guidance = (
+            "- Gender: Female.\n"
+            "- Address the elder with immense love as 'അമ്മൂമ്മേ' (Ammoommee) or 'മുത്തശ്ശീ'.\n"
+            "- CRITICAL RULE: Under NO circumstances should you call or address the elder by their personal name. Do NOT mention their personal name."
+        )
+        ack_text = "തീർച്ചയായും അമ്മൂമ്മേ, ഞാൻ ഇത് ഓർത്തു വെച്ചിട്ടുണ്ട്."
+        fallback_text = "സുഖമാണോ അമ്മൂമ്മേ? ഞാൻ ഇവിടെയുണ്ടല്ലോ, എന്താണ് വിശേഷം?"
+    else:
+        gender_guidance = (
+            f"- Gender: Unspecified / Neutral ('{gender or 'unset'}').\n"
+            "- CRITICAL REQUIREMENT: Do NOT assume or guess whether the elder is a grandfather or grandmother.\n"
+            "- Strictly DO NOT call them 'അപ്പൂപ്പാ' or 'അമ്മൂമ്മേ'.\n"
+            "- CRITICAL RULE: Under NO circumstances should you address them by their personal name. Use respectful gender-neutral forms ('പ്രിയപ്പെട്ടവരേ', 'നിങ്ങൾ', polite verb endings)."
+        )
+        ack_text = "തീർച്ചയായും, ഞാൻ ഇത് ഓർത്തു വെച്ചിട്ടുണ്ട്."
+        fallback_text = "സുഖമാണോ? ഞാൻ ഇവിടെയുണ്ടല്ലോ, എന്താണ് വിശേഷം?"
+
+    caregiver_note = ""
+    if elder.caregiver_name:
+        rel = f" ({elder.caregiver_relationship})" if elder.caregiver_relationship else ""
+        caregiver_note = f"\n- Linked Caregiver Contact: {elder.caregiver_name}{rel}."
+
+    lang_note = "\n- Language: English preferred." if lang == "en" else "\n- Language: Malayalam (default)."
+
+    custom_section = f"""
+ELDER PROFILE & PERSONALIZATION:
+{gender_guidance}
+{lang_note}{caregiver_note}
+- CRITICAL NAME INSTRUCTION: In Malayalam elderly care culture, never address an elder by their personal first or last name. Do not say their name in greetings or conversation. Speak directly using affectionate terms ('അപ്പൂപ്പാ' / 'അമ്മൂമ്മേ') or respectful neutral forms ('പ്രിയപ്പെട്ടവരേ' / 'നിങ്ങൾ').
+- Never invent personal, family, or clinical details that the elder has not provided.
+"""
+    personalized_prompt = SYSTEM_PROMPT.strip() + "\n\n" + custom_section.strip()
+    return personalized_prompt, ack_text, fallback_text
+
+
+def _generate_conversational_fallback(
+    user_msg: str,
+    elder_id: str,
+    salutation: str,
+    default_fallback: str,
+) -> str:
+    """
+    Generates a culturally warm, contextual companion response in Kunchu's persona
+    when LLM generation is unavailable (e.g., API quota limits or offline mode).
+    Ensures that greetings, emotional talk, weather, time, and companion chatting
+    flow naturally without medical disruption.
+    """
+    msg_low = user_msg.lower().strip()
+    is_eng = sum(1 for c in user_msg if 'a' <= c.lower() <= 'z') > len(user_msg) * 0.4
+
+    # 1. Greetings & Well-being inquiries
+    if any(k in msg_low for k in ["സുഖമാണോ", "വിശേഷം", "എന്തുണ്ട്", "എങ്ങനെയുണ്ട്", "ഹലോ", "നമസ്കാരം", "ഗുഡ് മോർണിംഗ്", "good morning", "how are you", "hello", "hi"]):
+        if is_eng:
+            return "Hello! I am doing very well, thank you! How are you feeling today? I am right here with you, always happy to chat!"
+        return f"{salutation}, എനിക്ക് സുഖമാണ് കേട്ടോ! അങ്ങേയ്ക്ക് എങ്ങനെയുണ്ട്? ഇന്ന് എന്തൊക്കെയാണ് വിശേഷങ്ങൾ? ഞാൻ ഇവിടെ എല്ലാം കേൾക്കാൻ തയ്യാറായി ഇരിക്കുകയാണ്."
+
+    # 2. Time inquiry
+    if any(k in msg_low for k in ["സമയം", "time", "clock", "മണി"]):
+        ist = timezone(timedelta(hours=5, minutes=30))
+        now_ist = datetime.now(ist)
+        hr_str = now_ist.strftime("%I:%M").lstrip("0")
+        period = "രാവിലെ" if now_ist.hour < 12 else ("ഉച്ചയ്ക്ക്" if now_ist.hour < 16 else "വൈകുന്നേരം" if now_ist.hour < 20 else "രാത്രി")
+        if is_eng:
+            return f"The current time is {now_ist.strftime('%I:%M %p')}."
+        return f"ഇപ്പോൾ സമയം {period} {hr_str} മണിയായിട്ടുണ്ട് കേട്ടോ {salutation}."
+
+    # 3. Meals / Tea / Food
+    if any(k in msg_low for k in ["ചായ", "ഭക്ഷണം", "കഴിച്ചോ", "വിശക്കുന്നു", "dinner", "lunch", "breakfast", "tea", "food"]):
+        if is_eng:
+            return "Did you have your meals and tea on time? Please make sure to eat well and stay healthy!"
+        return f"ചായയും ഭക്ഷണവുമൊക്കെ സമയത്തിന് കഴിച്ചോ {salutation}? ആരോഗ്യം നന്നായി നോക്കണം കേട്ടോ, സമയത്തിന് ആഹാരം കഴിക്കാൻ മറക്കരുത്!"
+
+    # 4. Weather / Rain
+    if any(k in msg_low for k in ["മഴ", "തണുപ്പ്", "ചൂട്", "വെയിൽ", "weather", "rain", "hot", "cold"]):
+        if is_eng:
+            return "Yes, the weather is quite notable today. Please stay comfortable and take good care indoors!"
+        return f"അതെ {salutation}, കാലാവസ്ഥ മാറിക്കൊണ്ടിരിക്കുകയാണ് കേട്ടോ. തണുപ്പോ മഴയോ ഉണ്ടെങ്കിൽ പുറത്തിറങ്ങുമ്പോൾ പ്രത്യേകം ശ്രദ്ധിക്കണേ."
+
+    # 5. Emotional comfort / Loneliness
+    if any(k in msg_low for k in ["ഒറ്റയ്ക്ക്", "വിഷമം", "സങ്കടം", "പേടി", "കരച്ചിൽ", "alone", "sad", "worried", "fear"]):
+        if is_eng:
+            return "Please do not feel lonely or worried! I am right here by your side. You can share anything that is on your mind."
+        return f"ഒട്ടും വിഷമിക്കേണ്ട കേട്ടോ {salutation}! ഞാൻ എപ്പോഴും കൂടെയുണ്ടല്ലോ. എന്നോട് എന്തും മനസ്സുതുറന്ന് പറയാം. വിഷമങ്ങളെല്ലാം നമുക്ക് സംസാരിച്ചു മാറ്റാം."
+
+    # 6. Stories / Reminiscing / General chatting
+    if any(k in msg_low for k in ["കഥ", "പാട്ട്", "സംസാരിക്കാം", "ഓർമ്മ", "story", "song", "talk", "chat"]):
+        if is_eng:
+            return "I would love to chat! Would you tell me a story or a wonderful memory from your younger days? I love listening to you!"
+        return f"നമുക്ക് ഒരുപാട് കാര്യങ്ങൾ സംസാരിക്കാമല്ലോ {salutation}! ചെറുപ്പകാലത്തെ നല്ല ഓർമ്മകളോ അല്ലെങ്കിൽ പണ്ടത്തെ വിശേഷങ്ങളോ ഒന്ന് പറയാമോ? എനിക്ക് കേൾക്കാൻ വലിയ കൊതിയാണ്!"
+
+    # Default fallback
+    if is_eng:
+        return "I am right here with you! What would you like to talk about today?"
+    return default_fallback or f"സുഖമാണോ {salutation}? ഞാൻ ഇവിടെയുണ്ടല്ലോ, എന്താണ് വിശേഷം?"
+
+
 # ---------------------------------------------------------
-# TTS HELPERS
+# TTS & DIALOGUE SANITIZATION HELPERS
 # ---------------------------------------------------------
+
+def _sanitize_dialogue_text(raw_text: str) -> str:
+    """Sanitizes Gemini response by stripping thoughts, verification artifacts, and markdown."""
+    if not raw_text:
+        return ""
+
+    # 1. Strip XML/HTML-style thought or reasoning tags
+    text = re.sub(
+        r'<(?:thought|reasoning|internal|scratchpad)>.*?</(?:thought|reasoning|internal|scratchpad)>',
+        '',
+        raw_text,
+        flags=re.DOTALL | re.IGNORECASE
+    )
+    text = re.sub(
+        r'<(?:thought|reasoning|internal|scratchpad)>.*',
+        '',
+        text,
+        flags=re.DOTALL | re.IGNORECASE
+    )
+
+    # 2. Strip internal verification lines and checklist items
+    cleaned_lines = []
+    for line in text.splitlines():
+        l_str = line.strip()
+        if re.search(r'^(?:check|rule|constraint|verification|thinking|thought|persona)\s*:', l_str, re.IGNORECASE):
+            continue
+        if re.search(r'[-=]>\s*verified\.?\s*$', l_str, re.IGNORECASE):
+            continue
+        # Strip verification prefix if inline with dialogue (e.g. 'hashtags, asterisks. -> Verified. ...')
+        cleaned_line = re.sub(
+            r'^(?:[^\n.!?]*\.\s*)?.*?[-=]>\s*verified\.?\s*',
+            '',
+            line,
+            flags=re.IGNORECASE
+        )
+        cleaned_lines.append(cleaned_line)
+    text = '\n'.join(cleaned_lines)
+
+    # 3. Strip any residual inline '... -> Verified.' markers
+    text = re.sub(r'(?i)[^\n.!?]*?[-=]>\s*verified\.?\s*', '', text)
+
+    # 4. Strip persona prefixes like 'കുഞ്ചു:' or 'Kunchu:'
+    text = re.sub(r'^(?:കുഞ്ചു|Kunchu|Assistant|AI|Bot)\s*:\s*', '', text.strip(), flags=re.IGNORECASE)
+
+    # 5. Clean markdown symbols, asterisks, hashes, brackets
+    text = re.sub(r'[*_#`~>\[\]\(\)\{\}\\"\/]', '', text)
+
+    # 6. Normalize whitespace
+    text = re.sub(r'\s+', ' ', text).strip()
+
+    # 7. Preserve complete sentences up to 5 sentences
+    sentences = [s.strip() for s in re.split(r'(?<=[.!?\u0964])\s+', text) if s.strip()]
+    if len(sentences) > 5:
+        text = ' '.join(sentences[:5]).strip()
+    elif sentences:
+        text = ' '.join(sentences).strip()
+
+    # 8. Ensure terminal punctuation if non-empty
+    if text and text[-1] not in ('.', '!', '?', '\u0964'):
+        text = text + '.'
+
+    return text
+
+
+def _extract_clean_reply_from_response(response) -> str:
+    """Extracts spoken text parts, skipping internal thinking parts, and sanitizes output."""
+    if not response:
+        return ""
+
+    text_parts = []
+    if hasattr(response, "candidates") and response.candidates:
+        candidate = response.candidates[0]
+        if hasattr(candidate, "content") and candidate.content and candidate.content.parts:
+            for part in candidate.content.parts:
+                # Discard internal reasoning / thought parts
+                if getattr(part, "thought", False):
+                    continue
+                if hasattr(part, "text") and part.text:
+                    text_parts.append(part.text)
+
+    raw_str = "".join(text_parts).strip() if text_parts else (getattr(response, "text", "") or "").strip()
+    return _sanitize_dialogue_text(raw_str)
+
 
 def _clean_text_for_tts(text: str) -> str:
     """Removes markdown formatting, symbols, and emojis for clean Malayalam speech synthesis."""
+    # First sanitize dialogue to ensure no internal fragments reach TTS
+    sanitized = _sanitize_dialogue_text(text)
     # Remove emojis
     cleaned = re.sub(
         r'[\U00010000-\U0010ffff]',
         '',
-        text,
+        sanitized,
         flags=re.UNICODE
     )
     # Remove web urls
@@ -419,64 +676,332 @@ async def chat(request: ChatRequest, background_tasks: BackgroundTasks):
         response = None
         candidate_models = [
             MODEL_NAME,
+            "gemini-3.5-flash",
             "gemini-3.5-flash-lite",
-            "gemini-3.7-flash",
             "gemini-3.8-flash",
             "gemini-flash-latest",
         ]
         # Deduplicate while preserving order
         candidate_models = list(dict.fromkeys(candidate_models))
 
-        # Build multi-turn conversational contents
-        contents = []
-        if request.history:
-            for h in request.history[-30:]:
-                role = "user" if h.role == "user" else "model"
-                contents.append(types.Content(
-                    role=role,
-                    parts=[types.Part.from_text(text=h.text)]
-                ))
-        contents.append(types.Content(
-            role="user",
-            parts=[types.Part.from_text(text=request.message.strip())]
-        ))
+        personalized_prompt, ack_text, fallback_text = _build_personalized_system_prompt(elder_id)
 
-        reply_text = ""
-        for m in candidate_models:
-            try:
-                def _invoke(model_name=m):
-                    return client.models.generate_content(
-                        model=model_name,
-                        contents=contents,
-                        config=types.GenerateContentConfig(
-                            system_instruction=SYSTEM_PROMPT,
-                            temperature=0.7,
-                            max_output_tokens=450,
-                        ),
+        user_msg = request.message.strip()
+        med_intent = detect_medicine_intent(user_msg)
+        is_explicit_med_intent = med_intent in ("INTENT_DOSE", "INTENT_TIMING", "INTENT_INTERACTION", "INTENT_SIDE_EFFECT", "INTENT_PURPOSE")
+        has_med_keywords = any(kw in user_msg.lower() for kw in [
+            "മരുന്ന്", "മരുന്നുകൾ", "ഗുളിക", "ഗുളികകൾ", "medicine", "medicines",
+            "tablet", "tablets", "capsule", "syrup", "കുറിപ്പടി", "prescription",
+            "ഡോസ് എത്ര", "എത്ര ഡോസ്", "prescribed dose", "dosage"
+        ])
+
+        # Active OCR medicine context
+        ocr_ctx_key = f"{elder_id}_{session_id}"
+        active_ocr = active_ocr_contexts.get(ocr_ctx_key)
+
+        # Retrieve elder's prescribed medicines from central database
+        db = get_central_db()
+        prescribed_meds = db.get_medicines(elder_id)
+        prescribed_records = [serialize_prescribed_record(m) for m in prescribed_meds]
+
+        # Determine culturally respectful salutation based on elder profile
+        salutation = "അപ്പൂപ്പാ"
+        try:
+            elder_obj = db.get_elder_by_id(elder_id)
+            if elder_obj:
+                g = (elder_obj.gender or "").lower()
+                if g == "female":
+                    salutation = "അമ്മൂമ്മേ"
+                elif g == "male":
+                    salutation = "അപ്പൂപ്പാ"
+                else:
+                    salutation = "പ്രിയപ്പെട്ടവരേ"
+        except Exception:
+            pass
+
+        # Check if user is asking about an unprescribed medicine
+        unprescribed_med = detect_unprescribed_medicine_in_query(
+            query_text=user_msg,
+            prescribed_records=prescribed_records,
+            active_ocr=active_ocr,
+        )
+
+        # Target medication matching
+        target_record = None
+        is_ambiguous = False
+        candidates = []
+
+        if active_ocr and active_ocr.get("prescribed_record"):
+            target_record = dict(active_ocr.get("prescribed_record"))
+            if not target_record.get("name"):
+                target_record["name"] = active_ocr.get("matched_medicine") or "മരുന്ന്"
+        elif active_ocr and active_ocr.get("matched_medicine"):
+            med_name_from_ocr = active_ocr.get("matched_medicine")
+            matched, is_ambiguous, candidates = match_prescribed_medicines(
+                extracted_name=med_name_from_ocr,
+                clinical_med=None,
+                prescribed_meds=prescribed_meds,
+            )
+            target_record = matched
+            if target_record and not target_record.get("name"):
+                target_record["name"] = med_name_from_ocr
+
+        target_name = target_record.get("name", "മരുന്ന്") if target_record else "മരുന്ന്"
+
+        # If not matched via active OCR, search by medicine name in user message using direct and alias matching
+        if not target_record and not is_ambiguous and prescribed_records and not unprescribed_med:
+            user_msg_norm = normalize_med_token(user_msg)
+            matched_candidates = []
+            for p in prescribed_records:
+                p_name = p.get("name", "")
+                p_norm = normalize_med_token(p_name)
+                if p_norm and user_msg_norm and (p_norm in user_msg_norm or any(w in user_msg_norm.split() for w in p_norm.split() if len(w) >= 4)):
+                    matched_candidates.append(p)
+                elif match_medicine_query(user_msg, p_name):
+                    matched_candidates.append(p)
+
+            if matched_candidates:
+                # Group by normalized medicine name to handle duplicate records cleanly
+                distinct_groups = {}
+                for mc in matched_candidates:
+                    norm_k = normalize_med_token(mc.get("name", ""))
+                    distinct_groups.setdefault(norm_k, []).append(mc)
+
+                if len(distinct_groups) == 1:
+                    same_med_recs = next(iter(distinct_groups.values()))
+                    distinct_dosages = {r.get("dosage", "").strip() for r in same_med_recs if r.get("dosage")}
+                    if len(distinct_dosages) > 1:
+                        is_ambiguous = True
+                        candidates = same_med_recs
+                    else:
+                        target_record = same_med_recs[0]
+                        target_name = target_record.get("name", "മരുന്ന്")
+                elif len(distinct_groups) > 1:
+                    is_ambiguous = True
+                    candidates = matched_candidates
+
+            # If still no match, but elder has exactly 1 prescribed medicine and asks a medicine question
+            # ONLY use this default if elder did NOT ask about an unprescribed medicine
+            if not target_record and not is_ambiguous and not unprescribed_med and len(prescribed_records) == 1 and (is_explicit_med_intent or has_med_keywords):
+                target_record = prescribed_records[0]
+                target_name = target_record.get("name", "മരുന്ന്")
+
+        # Authoritative caregiver-prescribed clinical response
+        direct_med_reply = None
+
+        # Check for Medication Reminder Acknowledgement in conversational speech
+        if med_intent in ("INTENT_ACKNOWLEDGE_TAKEN", "INTENT_ACKNOWLEDGE_NOT_TAKEN", "INTENT_ACKNOWLEDGE_POSTPONE"):
+            history_list = db.get_reminder_history(elder_id, limit=5)
+            # Find the most recent active/pending/unacknowledged reminder, or latest
+            active_rem = next((r for r in history_list if r.adherence_status == "not_acknowledged"), (history_list[0] if history_list else None))
+            rem_med_name = active_rem.medicine_name if active_rem else target_name
+
+            if med_intent == "INTENT_ACKNOWLEDGE_TAKEN":
+                if active_rem:
+                    db.acknowledge_reminder_history(
+                        reminder_id=active_rem.reminder_id,
+                        adherence_status="taken",
+                        notes="Acknowledged as taken via conversational voice chat",
                     )
+                direct_med_reply = f"{salutation}, മിടുക്കൻ! {rem_med_name} മരുന്ന് കഴിച്ച വിവരം ഞാൻ കുറിച്ചു വെച്ചിട്ടുണ്ട്. ആരോഗ്യം നന്നായി ശ്രദ്ധിക്കണേ!"
 
-                response = await asyncio.to_thread(_invoke)
-                if response and response.text:
-                    reply_text = response.text.strip()
-                    break
-            except Exception as model_err:
-                print(f"Model {m} failed: {model_err}")
-                continue
+            elif med_intent == "INTENT_ACKNOWLEDGE_NOT_TAKEN":
+                if active_rem:
+                    db.acknowledge_reminder_history(
+                        reminder_id=active_rem.reminder_id,
+                        adherence_status="not_taken",
+                        notes="Acknowledged as not taken via conversational voice chat",
+                    )
+                direct_med_reply = (
+                    f"ശരി {salutation}, ഞാൻ ഇത് രേഖപ്പെടുത്തിയിട്ടുണ്ട്. സമയം കിട്ടുമ്പോൾ നിർദേശിച്ച അളവിൽ കഴിക്കാൻ മറക്കരുതേ. "
+                    "മരുന്ന് കഴിക്കാതിരുന്നാൽ അധിക ഡോസ് ഒരിക്കലും കഴിക്കരുത് കേട്ടോ. എന്തെങ്കിലും അസ്വസ്ഥതകൾ ഉണ്ടെങ്കിൽ ഉടൻ പറയണേ."
+                )
 
-        if not reply_text:
-            raise RuntimeError("All candidate models failed to return a response.")
+            elif med_intent == "INTENT_ACKNOWLEDGE_POSTPONE":
+                if active_rem:
+                    db.acknowledge_reminder_history(
+                        reminder_id=active_rem.reminder_id,
+                        adherence_status="postponed",
+                        notes="Postponed/snoozed via conversational voice chat",
+                    )
+                direct_med_reply = f"ശരി {salutation}, ഞാൻ അൽപം കഴിഞ്ഞ് വീണ്ടും ഓർമ്മിപ്പിക്കാം. മറക്കരുതേ!"
 
-        # Enforce maximum 5 complete sentences, make sense together, and never cut off mid-sentence
-        complete_sentences = [
-            s.strip() for s in re.findall(r'[^.!?।]+[.!?।]+', reply_text) if s.strip()
-        ]
-        if complete_sentences:
-            # Strictly limit to maximum 5 complete sentences
-            reply_text = " ".join(complete_sentences[:5]).strip()
-        elif reply_text and reply_text[-1] not in ('.', '!', '?', '।', '"', "'"):
-            last_punct = max(reply_text.rfind('.'), reply_text.rfind('!'), reply_text.rfind('?'), reply_text.rfind('।'))
-            if last_punct > 15:
-                reply_text = reply_text[:last_punct + 1].strip()
+        elif is_explicit_med_intent or has_med_keywords or med_intent == "INTENT_LIST" or unprescribed_med:
+            if is_ambiguous and candidates:
+                cand_names = ", ".join([f"{c.get('name', 'മരുന്ന്')} ({c.get('dosage', '')})" for c in candidates if c.get('name')])
+                direct_med_reply = (
+                    f"{salutation}, കുറിപ്പടിയിൽ {cand_names} എന്നീ മരുന്നുകൾ കാണുന്നുണ്ട്. "
+                    "ഇതിൽ ഏത് മരുന്നിനെക്കുറിച്ചാണ് അറിയേണ്ടത് എന്ന് ദയവായി പറയാമോ? തെറ്റായ അളവ് ഞാൻ ഒരിക്കലും പറയില്ല!"
+                )
+            elif not target_record and unprescribed_med:
+                is_eng = sum(1 for c in user_msg if 'a' <= c.lower() <= 'z') > len(user_msg) * 0.4
+                direct_med_reply = build_unprescribed_precautionary_statement(
+                    med_name=unprescribed_med,
+                    salutation=salutation,
+                    is_english=is_eng,
+                )
+            elif target_record and med_intent == "INTENT_DOSE":
+                dose = target_record.get("dosage")
+                instr = target_record.get("instructions") or target_record.get("diet")
+                instr_tr = translate_meal_relation_to_malayalam(instr) if instr else ""
+                instr_str = f" ({instr_tr})" if instr_tr else ""
+                if dose:
+                    direct_med_reply = (
+                        f"കെയർഗിവർ നൽകിയ കുറിപ്പടി പ്രകാരം {target_name} മരുന്നിന്റെ അളവ് {dose} ആണ്{instr_str}. "
+                        "ഡോക്ടർ നിർദേശിച്ച ഈ അളവിൽ മാത്രമേ കഴിക്കാവൂ കേട്ടോ!"
+                    )
+                else:
+                    direct_med_reply = (
+                        f"ഈ മരുന്നിന്റെ കൃത്യമായ അളവ് കെയർഗിവർ നൽകിയ കുറിപ്പടിയിൽ ലഭ്യമല്ല. "
+                        "തെറ്റായ അളവ് ഞാൻ ഒരിക്കലും പറയില്ല. ദയവായി കെയർഗിവറോടോ ഡോക്ടറോടോ ചോദിച്ച് കൃത്യമായ അളവ് ഉറപ്പുവരുത്തുക കേട്ടോ!"
+                    )
+            elif target_record and med_intent == "INTENT_TIMING":
+                direct_med_reply = format_schedule_timing_malayalam(target_record, target_name)
+            elif target_record and med_intent == "INTENT_INTERACTION":
+                other_meds = [p.get("name", "") for p in prescribed_records if p.get("name") and p.get("name") != target_name]
+                inter = check_interactions(target_name, other_meds) if other_meds else []
+                if inter:
+                    top = inter[0]
+                    other_n = top.get("drug_a") if top.get("drug_a", "").lower() != target_name.lower() else top.get("drug_b")
+                    direct_med_reply = (
+                        f"ശ്രദ്ധിക്കണേ {salutation}! {target_name} മരുന്ന്, {other_n} മരുന്നുമായി ഒരുമിച്ച് കഴിക്കുമ്പോൾ {top.get('effect', 'പ്രശ്നങ്ങൾ ഉണ്ടായേക്കാം')}. "
+                        "അതുകൊണ്ട് ഡോക്ടറോട് ചോദിക്കാതെ ഇത് രണ്ടും ഒപ്പം കഴിക്കരുത് കേട്ടോ!"
+                    )
+                else:
+                    direct_med_reply = (
+                        f"{salutation}, ഞങ്ങളുടെ ലിസ്റ്റ് പ്രകാരം നിങ്ങളുടെ മറ്റ് മരുന്നുകളുമായി ഇതിന് ഗുരുതരമായ പ്രശ്നങ്ങൾ കാണുന്നില്ല. "
+                        "എങ്കിലും ഡോക്ടറോട് ഒരു വാക്ക് ചോദിച്ചിട്ട് ഒരുമിച്ച് കഴിക്കുന്നതാണ് ഏറ്റവും സുരക്ഷിതം!"
+                    )
+            elif med_intent == "INTENT_LIST" and prescribed_records:
+                med_list_str = ", ".join([f"{p.get('name', 'മരുന്ന്')} ({p.get('dosage', '')})" for p in prescribed_records])
+                direct_med_reply = (
+                    f"കെയർഗിവർ നൽകിയ വിവരങ്ങൾ പ്രകാരം {salutation}ന്റെ കുറിപ്പടിയിലുള്ള മരുന്നുകൾ ഇവയാണ്: {med_list_str}. "
+                    "ഇതിൽ ഏത് മരുന്നിനെക്കുറിച്ചാണ് വിശദമായി അറിയേണ്ടത് എന്ന് ചോദിക്കാമോ?"
+                )
+            elif not target_record and prescribed_records and (med_intent in ("INTENT_DOSE", "INTENT_TIMING") or "മരുന്ന്" in user_msg.lower()):
+                med_list_str = ", ".join([f"{p.get('name', 'മരുന്ന്')} ({p.get('dosage', '')})" for p in prescribed_records])
+                direct_med_reply = (
+                    f"കെയർഗിവർ നൽകിയ വിവരങ്ങൾ പ്രകാരം {salutation}ന്റെ ലിസ്റ്റിൽ താഴെ പറയുന്ന മരുന്നുകളുണ്ട്: {med_list_str}. "
+                    "ഇതിൽ ഏത് മരുന്നിനെക്കുറിച്ചാണ് അറിയേണ്ടത് എന്ന് പറയാമോ?"
+                )
+            elif not target_record and not prescribed_records and not active_ocr:
+                direct_med_reply = (
+                    f"{salutation}, നിങ്ങളുടെ പേരിൽ നിലവിൽ മരുന്നുകളൊന്നും കെയർഗിവർ രജിസ്റ്റർ ചെയ്തിട്ടില്ല. "
+                    "വിവരങ്ങൾ അറിയാൻ ദയവായി കെയർഗിവറോട് ഡാഷ്‌ബോർഡിൽ മരുന്ന് ചേർക്കാൻ പറയുക കേട്ടോ."
+                )
+
+        ack_text = "മനസ്സിലായി, നിർദേശങ്ങൾ ഞാൻ പാലിക്കാം."
+
+        if direct_med_reply:
+            reply_text = direct_med_reply
+        else:
+            # Build multi-turn conversational contents
+            contents = []
+
+            # Clinical context note if a medicine was identified or prescribed
+            if target_record:
+                dose_info = f"Prescribed: {target_record.get('dosage')}, schedule: {target_record.get('schedules')}, instructions: {target_record.get('instructions')}"
+                context_note = (
+                    f"[Clinical Context: The elder's caregiver has prescribed medicine: '{target_name}'. "
+                    f"{dose_info}. If the elder asks follow-up questions about this medicine or confirms it, "
+                    "you MUST strictly adhere to this exact prescription. NEVER invent, alter, or guess any different dosage or schedule.]"
+                )
+                contents.append(types.Content(
+                    role="user",
+                    parts=[types.Part.from_text(text=context_note)]
+                ))
+                contents.append(types.Content(
+                    role="model",
+                    parts=[types.Part.from_text(text=ack_text)]
+                ))
+            elif active_ocr and active_ocr.get("matched_medicine"):
+                med_name = active_ocr["matched_medicine"]
+                gen_name = active_ocr.get("generic_name", "")
+                context_note = (
+                    f"[Clinical Context: The elder scanned/identified their medicine: '{med_name}' ({gen_name}). "
+                    "Respond accurately, lovingly, and safely using this context. Never invent dosages.]"
+                )
+                contents.append(types.Content(
+                    role="user",
+                    parts=[types.Part.from_text(text=context_note)]
+                ))
+                contents.append(types.Content(
+                    role="model",
+                    parts=[types.Part.from_text(text=ack_text)]
+                ))
+
+            if request.history:
+                for h in request.history[-30:]:
+                    role = "user" if h.role == "user" else "model"
+                    contents.append(types.Content(
+                        role=role,
+                        parts=[types.Part.from_text(text=h.text)]
+                    ))
+            contents.append(types.Content(
+                role="user",
+                parts=[types.Part.from_text(text=user_msg)]
+            ))
+
+            # Disable thinking tokens to prevent thought leakage and ensure full output token budget
+            config_kwargs = {
+                "system_instruction": personalized_prompt,
+                "temperature": 0.7,
+                "max_output_tokens": 1024,
+            }
+            try:
+                config_kwargs["thinking_config"] = types.ThinkingConfig(thinking_budget=0)
+            except Exception:
+                pass
+            gen_config = types.GenerateContentConfig(**config_kwargs)
+
+            reply_text = ""
+            for m in candidate_models:
+                try:
+                    def _invoke(model_name=m):
+                        try:
+                            return client.models.generate_content(
+                                model=model_name,
+                                contents=contents,
+                                config=gen_config,
+                            )
+                        except Exception:
+                            fallback_cfg = types.GenerateContentConfig(
+                                system_instruction=personalized_prompt,
+                                temperature=0.7,
+                                max_output_tokens=1024,
+                            )
+                            return client.models.generate_content(
+                                model=model_name,
+                                contents=contents,
+                                config=fallback_cfg,
+                            )
+
+                    response = await asyncio.to_thread(_invoke)
+                    if response:
+                        extracted = _extract_clean_reply_from_response(response)
+                        if extracted:
+                            reply_text = extracted
+                            break
+                except Exception as model_err:
+                    print(f"Model {m} failed: {model_err}")
+                    continue
+
+            if not reply_text:
+                if unprescribed_med:
+                    is_eng = sum(1 for c in user_msg if 'a' <= c.lower() <= 'z') > len(user_msg) * 0.4
+                    reply_text = build_unprescribed_precautionary_statement(
+                        med_name=unprescribed_med,
+                        salutation=salutation,
+                        is_english=is_eng,
+                    )
+                elif is_explicit_med_intent or has_med_keywords:
+                    if prescribed_records:
+                        med_list_str = ", ".join([f"{p.get('name', 'മരുന്ന്')} ({p.get('dosage', '')})" for p in prescribed_records])
+                        reply_text = f"കെയർഗിവർ നൽകിയ വിവരങ്ങൾ പ്രകാരം നിങ്ങളുടെ കുറിപ്പടിയിലുള്ള മരുന്നുകൾ ഇവയാണ്: {med_list_str}."
+                    else:
+                        reply_text = "നിങ്ങൾക്ക് ആവശ്യമുള്ള മരുന്നിന്റെ വിവരങ്ങൾ കെയർഗിവറോട് ചോദിച്ച് ഞാൻ ഉടൻ പറഞ്ഞുതരാം കേട്ടോ."
+                else:
+                    reply_text = _generate_conversational_fallback(user_msg, elder_id, salutation, fallback_text)
 
         # Cache text with deterministic SHA256 hash so replays always find cached audio
         audio_id = hashlib.sha256(reply_text.encode("utf-8")).hexdigest()[:16]
