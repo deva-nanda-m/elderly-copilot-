@@ -167,6 +167,8 @@ class ChatRequest(BaseModel):
     elder_id: Optional[str] = "default_elder"
     session_id: Optional[str] = None
     message_id: Optional[str] = None
+    interaction_type: Optional[str] = None
+    interaction_source: Optional[str] = None
 
 
 class ChatResponse(BaseModel):
@@ -625,12 +627,18 @@ def _record_messages_to_central_db(
     audio_url: str,
     user_message_id: Optional[str] = None,
     assistant_message_id: Optional[str] = None,
+    interaction_type: Optional[str] = None,
+    interaction_source: Optional[str] = None,
 ):
     try:
         db = get_central_db()
         now_iso = datetime.now(timezone.utc).isoformat()
         u_id = user_message_id or f"msg_{elder_id}_{int(datetime.now(timezone.utc).timestamp()*1000)}_u"
-        a_id = assistant_message_id or f"msg_{elder_id}_{int(datetime.now(timezone.utc).timestamp()*1000)}_a"
+        a_id = assistant_message_id or (f"{user_message_id}_a" if user_message_id else f"msg_{elder_id}_{int(datetime.now(timezone.utc).timestamp()*1000)}_a")
+        meta = {
+            "interaction_type": interaction_type or "user_initiated",
+            "interaction_source": interaction_source or "unknown",
+        }
         u_msg = ChatMessageRecord(
             id=u_id,
             elder_id=elder_id,
@@ -638,6 +646,7 @@ def _record_messages_to_central_db(
             role=MessageRole.USER,
             text=user_text,
             timestamp=now_iso,
+            metadata=meta,
         )
         db.save_chat_message(u_msg)
         a_msg = ChatMessageRecord(
@@ -648,6 +657,7 @@ def _record_messages_to_central_db(
             text=assistant_text,
             audio_url=audio_url,
             timestamp=now_iso,
+            metadata=meta,
         )
         db.save_chat_message(a_msg)
     except Exception as e:
@@ -1020,9 +1030,22 @@ async def chat(request: ChatRequest, background_tasks: BackgroundTasks):
         except Exception as tts_err:
             print(f"Pre-generating TTS audio warning: {tts_err}")
 
-        assistant_message_id = f"msg_{elder_id}_{int(datetime.now(timezone.utc).timestamp()*1000)}_a"
+        assistant_message_id = (
+            f"{request.message_id}_a"
+            if request.message_id
+            else f"msg_{elder_id}_{int(datetime.now(timezone.utc).timestamp()*1000)}_a"
+        )
+        effective_interaction_type = (
+            request.interaction_type
+            or (
+                "system_initiated"
+                if med_intent in ("INTENT_ACKNOWLEDGE_TAKEN", "INTENT_ACKNOWLEDGE_NOT_TAKEN", "INTENT_ACKNOWLEDGE_POSTPONE")
+                else "user_initiated"
+            )
+        )
+        effective_interaction_source = request.interaction_source or "unknown"
 
-        # Persist conversation to central database asynchronously
+        # Persist conversation to central database asynchronously (updates existing session record)
         background_tasks.add_task(
             _record_messages_to_central_db,
             elder_id,
@@ -1032,6 +1055,8 @@ async def chat(request: ChatRequest, background_tasks: BackgroundTasks):
             audio_url,
             request.message_id,
             assistant_message_id,
+            effective_interaction_type,
+            effective_interaction_source,
         )
 
         return ChatResponse(

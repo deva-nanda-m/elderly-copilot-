@@ -128,6 +128,59 @@ class ConversationSession(BaseModel):
     summary_notes: Optional[str] = None
 
 
+class InteractionType(str, Enum):
+    USER_INITIATED = "user_initiated"
+    SYSTEM_INITIATED = "system_initiated"
+
+
+class InteractionSource(str, Enum):
+    VOICE = "voice"
+    TEXT = "text"
+    OCR = "ocr"
+    PROACTIVE_REMINDER = "proactive_reminder"
+    MIXED = "mixed"
+    UNKNOWN = "unknown"
+
+
+class SessionStatus(str, Enum):
+    ACTIVE = "active"
+    COMPLETED = "completed"
+    INTERRUPTED = "interrupted"
+    INCOMPLETE = "incomplete"
+
+
+class InteractionSession(BaseModel):
+    id: Optional[int] = None
+    session_id: str
+    elder_id: str
+    start_time: str = Field(default_factory=lambda: datetime.now(timezone.utc).isoformat())
+    end_time: Optional[str] = None
+    duration: Optional[float] = None
+    message_count: int = 0
+    user_message_count: int = 0
+    assistant_message_count: int = 0
+    interaction_type: str = InteractionType.USER_INITIATED.value
+    interaction_source: str = InteractionSource.UNKNOWN.value
+    status: str = SessionStatus.ACTIVE.value
+    created_at: str = Field(default_factory=lambda: datetime.now(timezone.utc).isoformat())
+    updated_at: str = Field(default_factory=lambda: datetime.now(timezone.utc).isoformat())
+
+
+class StartSessionRequest(BaseModel):
+    elder_id: Optional[str] = None
+    session_id: str = Field(..., min_length=1)
+    start_time: Optional[str] = None
+    interaction_type: Optional[str] = InteractionType.USER_INITIATED.value
+    interaction_source: Optional[str] = InteractionSource.UNKNOWN.value
+
+
+class EndSessionRequest(BaseModel):
+    elder_id: Optional[str] = None
+    session_id: str = Field(..., min_length=1)
+    end_time: Optional[str] = None
+    status: Optional[str] = SessionStatus.COMPLETED.value
+
+
 # ==============================================================================
 # 3. SENTIMENT ANALYSIS RECORDS
 # ==============================================================================
@@ -291,6 +344,8 @@ class SyncActionType(str, Enum):
     UPDATE_CAREGIVER = "update_caregiver"
     LOG_REMINDER_HISTORY = "log_reminder_history"
     ACKNOWLEDGE_REMINDER = "acknowledge_reminder"
+    START_SESSION = "start_session"
+    END_SESSION = "end_session"
 
 
 class SyncOperation(BaseModel):

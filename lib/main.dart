@@ -115,6 +115,7 @@ class ChatMessage {
   final String? audioUrl;
   final DateTime timestamp;
   final String syncStatus; // 'synced', 'pending', 'failed'
+  final String interactionSource;
 
   ChatMessage({
     String? id,
@@ -125,6 +126,7 @@ class ChatMessage {
     this.audioUrl,
     DateTime? timestamp,
     this.syncStatus = 'synced',
+    this.interactionSource = 'text',
   })  : id = id ?? 'msg_${elderId ?? "elder"}_${DateTime.now().millisecondsSinceEpoch}_${isUser ? "u" : "a"}',
         elderId = elderId ?? 'elder_default',
         sessionId = sessionId ?? 'session_default',
@@ -154,7 +156,7 @@ class ElderCareHome extends StatefulWidget {
 // ============================================================
 
 class _ElderCareHomeState extends State<ElderCareHome>
-    with TickerProviderStateMixin {
+    with TickerProviderStateMixin, WidgetsBindingObserver {
   // ----------------------------------------------------------
   // CONTROLLERS
   // ----------------------------------------------------------
@@ -213,6 +215,8 @@ class _ElderCareHomeState extends State<ElderCareHome>
   bool hasEarlierMessages = true;
   String? offlineNotice;
   ChatMessage? pendingRetryMessage;
+  bool _sessionStarted = false;
+  bool _sessionEnded = false;
 
   // ----------------------------------------------------------
   // MEDICINE OCR & IMAGE SELECTION STATES
@@ -354,6 +358,20 @@ class _ElderCareHomeState extends State<ElderCareHome>
       syncStatus: 'pending',
     );
 
+    const ocrMeta = {
+      'interaction_type': 'user_initiated',
+      'interaction_source': 'ocr',
+    };
+    if (!_sessionStarted) {
+      _sessionStarted = true;
+      await LocalStorageService.startInteractionSession(
+        elderId: elderId,
+        sessionId: sessionId,
+        interactionType: 'user_initiated',
+        interactionSource: 'ocr',
+      );
+    }
+
     await LocalStorageService.saveChatMessage(
       id: userMsg.id,
       elderId: userMsg.elderId,
@@ -361,6 +379,7 @@ class _ElderCareHomeState extends State<ElderCareHome>
       role: 'user',
       text: userMsg.text,
       timestamp: userMsg.timestamp,
+      metadata: ocrMeta,
       syncStatus: 'pending',
     );
 
@@ -381,6 +400,8 @@ class _ElderCareHomeState extends State<ElderCareHome>
       }
       request.fields["elder_id"] = elderId;
       request.fields["session_id"] = sessionId;
+      request.fields["message_id"] = userMsg.id;
+      request.fields["interaction_source"] = "ocr";
       if (questionText.isNotEmpty) {
         request.fields["question"] = questionText;
       }
@@ -403,7 +424,9 @@ class _ElderCareHomeState extends State<ElderCareHome>
         final reply = _sanitizeResponseText(rawReply.toString());
         final audioUrl = data["audio_url"] as String?;
 
-        final botMsgId = 'msg_${elderId}_${DateTime.now().millisecondsSinceEpoch}_b';
+        final botMsgId = data["message_id"] ??
+            'msg_${elderId}_${DateTime.now().millisecondsSinceEpoch}_b';
+        await LocalStorageService.markMessageSynced(userMsg.id);
         final botMsg = ChatMessage(
           id: botMsgId,
           elderId: elderId,
@@ -419,10 +442,11 @@ class _ElderCareHomeState extends State<ElderCareHome>
           id: botMsg.id,
           elderId: botMsg.elderId,
           sessionId: botMsg.sessionId,
-          role: 'model',
+          role: 'assistant',
           text: botMsg.text,
           audioUrl: botMsg.audioUrl,
           timestamp: botMsg.timestamp,
+          metadata: ocrMeta,
           syncStatus: 'synced',
         );
 
@@ -486,6 +510,12 @@ class _ElderCareHomeState extends State<ElderCareHome>
         hasEarlierMessages = cached.length >= 30;
       });
       scrollToBottom();
+
+      // Recover any unclosed sessions from unexpected app closure before syncing
+      await LocalStorageService.recoverUnclosedSessions(
+        elderId: elderId,
+        currentSessionId: sessionId,
+      );
 
       // Trigger duplicate-safe sync for any offline messages
       _triggerBackgroundSync();
@@ -1297,6 +1327,7 @@ class _ElderCareHomeState extends State<ElderCareHome>
   @override
   void initState() {
     super.initState();
+    WidgetsBinding.instance.addObserver(this);
     sessionId = "session_${DateTime.now().millisecondsSinceEpoch}";
     _loadLocalHistory();
 
@@ -1419,56 +1450,266 @@ class _ElderCareHomeState extends State<ElderCareHome>
   // SPEECH TO TEXT SETUP (VOICE SPEAKING INPUT)
   // ==========================================================
 
-  Future<void> initSpeech() async {
+  bool _isInitializingSpeech = false;
+
+  /// Resolves the most suitable speech recognition locale supported by the host platform/browser.
+  /// Prioritizes Malayalam (ml-IN / ml_IN), then Indian English (en-IN), then system default.
+  Future<String?> _resolveBestSpeechLocale() async {
     try {
+      final locales = await speechToText.locales();
+      debugPrint('[STT] Available locales reported: ${locales.length}');
+      if (locales.isNotEmpty) {
+        // 1. Prioritize Malayalam
+        final ml = locales.where((l) {
+          final id = l.localeId.toLowerCase().replaceAll('_', '-');
+          final name = l.name.toLowerCase();
+          return id.startsWith('ml') || name.contains('malayalam');
+        }).firstOrNull;
+        if (ml != null) {
+          debugPrint('[STT] Selected Malayalam locale: ${ml.localeId} (${ml.name})');
+          return ml.localeId;
+        }
+
+        // 2. Prioritize Indian English
+        final enIn = locales.where((l) {
+          final id = l.localeId.toLowerCase().replaceAll('_', '-');
+          return id.startsWith('en-in');
+        }).firstOrNull;
+        if (enIn != null) {
+          debugPrint('[STT] Fallback to Indian English locale: ${enIn.localeId}');
+          return enIn.localeId;
+        }
+
+        // 3. Fallback to any English locale
+        final en = locales
+            .where((l) => l.localeId.toLowerCase().startsWith('en'))
+            .firstOrNull;
+        if (en != null) {
+          debugPrint('[STT] Fallback to English locale: ${en.localeId}');
+          return en.localeId;
+        }
+
+        return locales.first.localeId;
+      }
+
+      // If locales list is empty (common in Web/Windows before warm-up), check systemLocale
+      final sys = await speechToText.systemLocale();
+      if (sys != null && sys.localeId.isNotEmpty) {
+        debugPrint('[STT] Using system locale: ${sys.localeId}');
+        return sys.localeId;
+      }
+    } catch (e) {
+      debugPrint('[STT] Error resolving locale: $e');
+    }
+
+    // Default recommendation: hyphenated BCP-47 for Web, underscore for Android
+    return kIsWeb ? 'ml-IN' : 'ml_IN';
+  }
+
+  /// Initialize speech recognition with error and status handlers.
+  Future<bool> initSpeech() async {
+    if (_isInitializingSpeech) return speechEnabled;
+    _isInitializingSpeech = true;
+    try {
+      debugPrint('[STT] Initializing speech engine...');
+
+      final options = <stt.SpeechConfigOption>[];
+      if (!kIsWeb && defaultTargetPlatform == TargetPlatform.android) {
+        options.add(stt.SpeechToText.androidNoBluetooth);
+      }
+
       final available = await speechToText.initialize(
-        onError: (error) {
-          debugPrint('STT Error: $error');
-          if (mounted && isListening) {
+        onError: (errorNotification) {
+          debugPrint('[STT] Error event: ${errorNotification.errorMsg} (permanent: ${errorNotification.permanent})');
+          if (mounted) {
             setState(() => isListening = false);
+            _handleSpeechError(errorNotification.errorMsg);
           }
         },
         onStatus: (status) {
-          debugPrint('STT Status: $status');
-          if (status == 'done' || status == 'notListening') {
+          debugPrint('[STT] Status: $status');
+          if (status == 'listening') {
+            if (mounted && !isListening) {
+              setState(() => isListening = true);
+            }
+          } else if (status == 'done' || status == 'notListening' || status == 'doneNoResult') {
             if (mounted && isListening) {
               setState(() => isListening = false);
               _finishVoiceInputAndSend();
             }
           }
         },
+        debugLogging: kDebugMode,
+        options: options,
       );
 
       if (available) {
-        final locales = await speechToText.locales();
-        String selected = 'ml_IN';
-        if (locales.isNotEmpty) {
-          final ml = locales
-              .where((l) =>
-                  l.localeId.toLowerCase().startsWith('ml') ||
-                  l.name.toLowerCase().contains('malayalam'))
-              .firstOrNull;
-          final en = locales
-              .where((l) => l.localeId.toLowerCase().startsWith('en'))
-              .firstOrNull;
-          selected = ml?.localeId ??
-              en?.localeId ??
-              (locales.isNotEmpty ? locales.first.localeId : 'ml_IN');
+        final resolvedLocale = await _resolveBestSpeechLocale();
+        if (mounted) {
+          setState(() {
+            speechEnabled = true;
+            speechLocaleId = resolvedLocale ?? (kIsWeb ? 'ml-IN' : 'ml_IN');
+          });
         }
-        setState(() {
-          speechEnabled = true;
-          speechLocaleId = selected;
-        });
-        debugPrint('STT initialized with locale: $speechLocaleId');
+        debugPrint('[STT] Initialized successfully. Active locale: $speechLocaleId');
+        return true;
       } else {
+        if (mounted) {
+          setState(() {
+            speechEnabled = false;
+          });
+        }
+        debugPrint('[STT] Speech recognition not available on current device/environment.');
+        return false;
+      }
+    } catch (e) {
+      debugPrint('[STT] Exception during initSpeech: $e');
+      if (mounted) {
         setState(() {
           speechEnabled = false;
         });
-        debugPrint('STT not available on this platform/device');
       }
-    } catch (e) {
-      debugPrint('STT init exception: $e');
+      return false;
+    } finally {
+      _isInitializingSpeech = false;
     }
+  }
+
+  DateTime? _lastSpeechErrorTime;
+
+  /// Handles speech errors gracefully with helpful notifications for elders.
+  void _handleSpeechError(String errorMsg) {
+    if (!mounted) return;
+    final now = DateTime.now();
+    if (_lastSpeechErrorTime != null && now.difference(_lastSpeechErrorTime!).inMilliseconds < 2500) {
+      return; // Suppress rapid repeated error notifications
+    }
+    _lastSpeechErrorTime = now;
+
+    final lower = errorMsg.toLowerCase();
+
+    // Normal silence timeouts / no speech detected / benign aborts
+    if (lower.contains('no_match') ||
+        lower.contains('speech_timeout') ||
+        lower.contains('no-speech') ||
+        lower.contains('aborted') ||
+        lower.contains('already started') ||
+        lower.contains('invalidstateerror')) {
+      final text = messageController.text.trim();
+      if (text.isEmpty &&
+          !lower.contains('aborted') &&
+          !lower.contains('already started') &&
+          !lower.contains('invalidstateerror')) {
+        ScaffoldMessenger.of(context).clearSnackBars();
+        ScaffoldMessenger.of(context).showSnackBar(
+          const SnackBar(
+            content: Text(
+              "ശബ്ദം കേൾക്കാൻ കഴിഞ്ഞില്ല. മൈക്ക് ബട്ടൺ തൊട്ട് വീണ്ടും സംസാരിക്കൂ. (Could not hear speech. Please tap mic and speak again.)",
+              style: TextStyle(fontSize: 14),
+            ),
+            backgroundColor: Color(0xFF4D8F80),
+            duration: Duration(seconds: 3),
+          ),
+        );
+      }
+      return;
+    }
+
+    ScaffoldMessenger.of(context).clearSnackBars();
+
+    if (lower.contains('service-not-allowed')) {
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(
+          content: const Text(
+            "ബ്രൗസറിലെ സ്പീച്ച് റെക്കഗ്നിഷൻ സർവീസ് ലഭ്യമല്ല (Browser speech recognition service blocked/unavailable). താഴെയുള്ള ടെക്സ്റ്റ് ബോക്സിൽ ടൈപ്പ് ചെയ്തും സംസാരിക്കാം.",
+            style: TextStyle(fontSize: 14),
+          ),
+          backgroundColor: const Color(0xFFD32F2F),
+          duration: const Duration(seconds: 4),
+          action: SnackBarAction(
+            label: "ശരി",
+            textColor: Colors.white,
+            onPressed: () {},
+          ),
+        ),
+      );
+      return;
+    }
+
+    if (lower.contains('audio-capture')) {
+      ScaffoldMessenger.of(context).showSnackBar(
+        const SnackBar(
+          content: Text(
+            "മൈക്രോഫോൺ കണക്ട് ചെയ്യാൻ കഴിഞ്ഞില്ല. മൈക്ക് മറ്റ് ആപ്പുകൾ ഉപയോഗിക്കുകയാണോ എന്ന് പരിശോധിക്കുക.",
+            style: TextStyle(fontSize: 14),
+          ),
+          backgroundColor: Color(0xFFD32F2F),
+          duration: Duration(seconds: 4),
+        ),
+      );
+      return;
+    }
+
+    if (lower.contains('permission') || lower.contains('not-allowed')) {
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(
+          content: Text(
+            kIsWeb
+                ? "മൈക്രോഫോൺ കണക്ട് ചെയ്യാൻ കഴിഞ്ഞില്ല ($errorMsg). ബ്രൗസറിൽ Permission നൽകിയിട്ടുണ്ടെങ്കിൽ Windows Settings > Privacy > Microphone 'On' ആണെന്നും മറ്റ് ആപ്പുകൾ മൈക്ക് ഉപയോഗിക്കുന്നില്ലെന്നും ഉറപ്പാക്കുക."
+                : "മൈക്രോഫോൺ അനുമതി ആവശ്യമാണ് ($errorMsg). Settings-ൽ ElderCare ആപ്പിന് Microphone അനുമതി നൽകുക.",
+            style: const TextStyle(fontSize: 14),
+          ),
+          backgroundColor: const Color(0xFFD32F2F),
+          duration: const Duration(seconds: 4),
+          action: SnackBarAction(
+            label: "ശരി",
+            textColor: Colors.white,
+            onPressed: () {},
+          ),
+        ),
+      );
+      return;
+    }
+
+    if (lower.contains('network')) {
+      ScaffoldMessenger.of(context).showSnackBar(
+        const SnackBar(
+          content: Text(
+            "വോയിസ് തിരിച്ചറിയാൻ ഇന്റർനെറ്റ് കണക്ഷൻ ആവശ്യമാണ്. കണക്ഷൻ പരിശോധിക്കുക.",
+            style: TextStyle(fontSize: 14),
+          ),
+          backgroundColor: Color(0xFFE57373),
+          duration: Duration(seconds: 4),
+        ),
+      );
+      return;
+    }
+
+    if (lower.contains('language')) {
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(
+          content: Text(
+            "ഭാഷാ പിന്തുണ ലഭ്യമല്ല ($errorMsg). സിസ്റ്റം ഡിഫോൾട്ട് ഭാഷയിൽ പ്രവർത്തിക്കുന്നു.",
+            style: const TextStyle(fontSize: 14),
+          ),
+          backgroundColor: const Color(0xFF4D8F80),
+          duration: const Duration(seconds: 4),
+        ),
+      );
+      return;
+    }
+
+    debugPrint('[STT] Unhandled speech error: $errorMsg');
+    ScaffoldMessenger.of(context).showSnackBar(
+      SnackBar(
+        content: Text(
+          "വോയിസ് ഇൻപുട്ട് താൽക്കാലികമായി ലഭ്യമല്ല ($errorMsg). എഴുതി സന്ദേശങ്ങൾ അയക്കാം.",
+          style: const TextStyle(fontSize: 14),
+        ),
+        backgroundColor: const Color(0xFF4D8F80),
+        duration: const Duration(seconds: 3),
+      ),
+    );
   }
 
   // Safe submission of voice input that prevents duplicate sends
@@ -1477,9 +1718,121 @@ class _ElderCareHomeState extends State<ElderCareHome>
     final text = messageController.text.trim();
     if (text.isNotEmpty && !isThinking) {
       isSubmittingVoice = true;
-      sendMessage().whenComplete(() {
-        isSubmittingVoice = false;
+      sendMessage(interactionSource: 'voice').whenComplete(() {
+        if (mounted) {
+          setState(() {
+            isSubmittingVoice = false;
+          });
+        }
       });
+    }
+  }
+
+  /// Displays clear guidance when microphone/speech recognition is unavailable.
+  void _showVoiceUnavailableHelp() {
+    if (!mounted) return;
+
+    if (!kIsWeb && defaultTargetPlatform == TargetPlatform.windows) {
+      showDialog(
+        context: context,
+        builder: (ctx) => AlertDialog(
+          shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(16)),
+          title: const Row(
+            children: [
+              Icon(Icons.mic_off_rounded, color: Color(0xFFE53935), size: 26),
+              SizedBox(width: 10),
+              Expanded(
+                child: Text(
+                  "വോയിസ് ഇൻപുട്ട് സഹായം",
+                  style: TextStyle(fontWeight: FontWeight.bold, fontSize: 18),
+                ),
+              ),
+            ],
+          ),
+          content: Column(
+            mainAxisSize: MainAxisSize.min,
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              const Text(
+                "വോയിസ് ഇൻപുട്ട് ഉപയോഗിക്കാനുള്ള വഴികൾ:",
+                style: TextStyle(fontWeight: FontWeight.bold, fontSize: 14),
+              ),
+              const SizedBox(height: 12),
+              Container(
+                padding: const EdgeInsets.all(10),
+                decoration: BoxDecoration(
+                  color: const Color(0xFFF0FDF4),
+                  borderRadius: BorderRadius.circular(8),
+                  border: Border.all(color: const Color(0xFF86EFAC)),
+                ),
+                child: const Row(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    Icon(Icons.check_circle_outline, color: Color(0xFF16A34A), size: 20),
+                    SizedBox(width: 8),
+                    Expanded(
+                      child: Text(
+                        "Google Chrome ബ്രൗസറിൽ പ്രവർത്തിപ്പിക്കുക:\nflutter run -d chrome\n(മലയാളം & ഇംഗ്ലീഷ് വോയിസ് നേരിട്ട് പ്രവർത്തിക്കും)",
+                        style: TextStyle(fontSize: 13, height: 1.35),
+                      ),
+                    ),
+                  ],
+                ),
+              ),
+              const SizedBox(height: 10),
+              const Text(
+                "• Android ഫോണിലോ എമുലേറ്ററിലോ പ്രവർത്തിപ്പിക്കുക:\n  flutter run -d android",
+                style: TextStyle(fontSize: 13, height: 1.35),
+              ),
+              const SizedBox(height: 8),
+              const Text(
+                "• വിൻഡോസ് ഡെസ്ക്ടോപ്പിൽ: Settings > Privacy & security > Microphone & Speech ഓൺ ചെയ്യുക.",
+                style: TextStyle(fontSize: 13, height: 1.35),
+              ),
+              const SizedBox(height: 8),
+              const Text(
+                "• ഇപ്പോൾ താഴെയുള്ള ടെക്സ്റ്റ് ബോക്സ് വഴി എഴുതിയും സംസാരിക്കാം.",
+                style: TextStyle(fontSize: 13, color: Color(0xFF4D8F80)),
+              ),
+            ],
+          ),
+          actions: [
+            TextButton(
+              onPressed: () => Navigator.pop(ctx),
+              child: const Text("ശരി (OK)", style: TextStyle(color: Color(0xFF4D8F80), fontSize: 15)),
+            ),
+          ],
+        ),
+      );
+    } else if (kIsWeb) {
+      ScaffoldMessenger.of(context).clearSnackBars();
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(
+          content: const Text(
+            "വോയിസ് ഇൻപുട്ട് ആരംഭിക്കാൻ കഴിഞ്ഞില്ല. ബ്രൗസറിലെ Microphone അനുമതിയും Windows Privacy Microphone സെറ്റിങ്സും പരിശോധിക്കുക.",
+            style: TextStyle(fontSize: 14),
+          ),
+          backgroundColor: const Color(0xFFD32F2F),
+          duration: const Duration(seconds: 4),
+          action: SnackBarAction(
+            label: "ശരി",
+            textColor: Colors.white,
+            onPressed: () {},
+          ),
+        ),
+      );
+    } else {
+      ScaffoldMessenger.of(context).clearSnackBars();
+      ScaffoldMessenger.of(context).showSnackBar(
+        const SnackBar(
+          content: Text(
+            "മൈക്രോഫോൺ പ്രവർത്തനസജ്ജമല്ല. ഫോൺ Settings-ൽ മൈക്രോഫോൺ അനുമതി പരിശോധിക്കുക.",
+            style: TextStyle(fontSize: 14),
+          ),
+          backgroundColor: Color(0xFF4D8F80),
+          duration: Duration(seconds: 4),
+        ),
+      );
     }
   }
 
@@ -1488,59 +1841,89 @@ class _ElderCareHomeState extends State<ElderCareHome>
   // ==========================================================
 
   Future<void> toggleListening() async {
-    if (isListening) {
-      await speechToText.stop();
-      setState(() => isListening = false);
+    // 1. If currently listening, stop and submit
+    if (isListening || speechToText.isListening) {
+      try {
+        await speechToText.stop();
+      } catch (e) {
+        debugPrint('[STT] Stop exception: $e');
+      }
+      if (mounted) {
+        setState(() => isListening = false);
+      }
       _finishVoiceInputAndSend();
-    } else {
-      if (isSpeaking) {
-        await stopSpeaking();
-      }
+      return;
+    }
 
-      if (!speechEnabled) {
-        await initSpeech();
-      }
+    // 2. Stop TTS playback if currently active so it doesn't feed back into mic
+    if (isSpeaking) {
+      await stopSpeaking();
+    }
 
-      if (speechEnabled) {
+    // 3. Ensure speech recognition is initialized
+    if (!speechEnabled || !speechToText.isAvailable) {
+      final success = await initSpeech();
+      if (!success) {
+        if (!mounted) return;
+        _showVoiceUnavailableHelp();
+        return;
+      }
+    }
+
+    // 4. Cancel any dangling session before starting
+    try {
+      if (speechToText.isListening) {
+        await speechToText.cancel();
+      }
+    } catch (_) {}
+
+    // 5. Start listening
+    try {
+      if (mounted) {
         setState(() {
           isListening = true;
         });
-        messageController.clear();
+      }
+      messageController.clear();
 
-        await speechToText.listen(
-          onResult: (result) {
-            if (!mounted) return;
-            setState(() {
-              messageController.text = result.recognizedWords;
-            });
-            // If final result is reached and valid, submit safely
-            if (result.finalResult &&
-                result.recognizedWords.trim().isNotEmpty) {
-              speechToText.stop();
+      final options = stt.SpeechListenOptions(
+        listenMode: kIsWeb ? stt.ListenMode.confirmation : stt.ListenMode.dictation,
+        pauseFor: const Duration(seconds: 4), // 4 seconds for elders to comfortably pause
+        listenFor: const Duration(seconds: 60), // Up to 60 seconds listening window
+        partialResults: true,
+        localeId: speechLocaleId,
+        cancelOnError: true, // Stop on permanent error instead of infinite callback loop
+      );
+
+      await speechToText.listen(
+        onResult: (result) {
+          if (!mounted) return;
+          setState(() {
+            messageController.text = result.recognizedWords;
+          });
+          // Submit as soon as final result is confirmed with content (mobile)
+          if (result.finalResult && result.recognizedWords.trim().isNotEmpty) {
+            speechToText.stop();
+            if (mounted) {
               setState(() => isListening = false);
-              _finishVoiceInputAndSend();
             }
-          },
-          listenOptions: stt.SpeechListenOptions(
-            listenMode: stt.ListenMode.dictation,
-            pauseFor: const Duration(seconds: 3), // Accommodate elder pauses
-            listenFor: const Duration(seconds: 45), // Generous speech window
-            partialResults: true,
-            localeId: speechLocaleId,
-          ),
-        );
-      } else {
-        if (!mounted) return;
-        ScaffoldMessenger.of(context).showSnackBar(
-          const SnackBar(
-            content: Text(
-              "വോയിസ് ഇൻപുട്ട് ഈ ഉപകരണത്തിൽ ലഭ്യമല്ല. ദയവായി എഴുതി ചോദിക്കൂ.",
-              style: TextStyle(fontSize: 15),
-            ),
-            backgroundColor: Color(0xFF4D8F80),
-            duration: Duration(seconds: 3),
-          ),
-        );
+            _finishVoiceInputAndSend();
+          }
+        },
+        listenOptions: options,
+      );
+    } catch (e) {
+      debugPrint('[STT] Exception during listen: $e');
+      if (mounted) {
+        setState(() => isListening = false);
+        final errLower = e.toString().toLowerCase();
+        if (errLower.contains('already started') || errLower.contains('invalidstateerror')) {
+          try {
+            await speechToText.cancel();
+          } catch (_) {}
+        } else {
+          _handleSpeechError(e.toString());
+        }
       }
     }
   }
@@ -1549,7 +1932,29 @@ class _ElderCareHomeState extends State<ElderCareHome>
   // SEND MESSAGE TO BACKEND
   // ==========================================================
 
-  Future<void> sendMessage({ChatMessage? retryMsg}) async {
+  Future<void> _endCurrentSession({String status = 'completed'}) async {
+    if (!_sessionStarted || _sessionEnded) return;
+    _sessionEnded = true;
+    await LocalStorageService.endInteractionSession(
+      elderId: elderId,
+      sessionId: sessionId,
+      status: status,
+      token: token,
+      baseUrl: baseUrl,
+    );
+  }
+
+  @override
+  void didChangeAppLifecycleState(AppLifecycleState state) {
+    if (state == AppLifecycleState.detached) {
+      _endCurrentSession(status: 'completed');
+    }
+  }
+
+  Future<void> sendMessage({
+    ChatMessage? retryMsg,
+    String interactionSource = 'text',
+  }) async {
     if (isThinking) return;
 
     if (retryMsg == null && _selectedImageBytes != null) {
@@ -1587,6 +1992,9 @@ class _ElderCareHomeState extends State<ElderCareHome>
       }
     }
 
+    final effectiveSource = retryMsg != null
+        ? retryMsg.interactionSource
+        : (isSubmittingVoice ? 'voice' : interactionSource);
     final userMsgId = retryMsg?.id ??
         'msg_${elderId}_${DateTime.now().millisecondsSinceEpoch}_u';
     final userMsg = retryMsg ??
@@ -1598,9 +2006,27 @@ class _ElderCareHomeState extends State<ElderCareHome>
           isUser: true,
           timestamp: DateTime.now(),
           syncStatus: 'pending',
+          interactionSource: effectiveSource,
         );
 
     // 1. SAVE USER MESSAGE TO SQLITE BEFORE NETWORK REQUEST
+    final initialType = ProactiveCareService.instance.activeReminder != null
+        ? 'system_initiated'
+        : 'user_initiated';
+    final msgMeta = {
+      'interaction_type': initialType,
+      'interaction_source': effectiveSource,
+    };
+    if (!_sessionStarted) {
+      _sessionStarted = true;
+      await LocalStorageService.startInteractionSession(
+        elderId: elderId,
+        sessionId: sessionId,
+        interactionType: initialType,
+        interactionSource: effectiveSource,
+      );
+    }
+
     await LocalStorageService.saveChatMessage(
       id: userMsg.id,
       elderId: userMsg.elderId,
@@ -1608,6 +2034,7 @@ class _ElderCareHomeState extends State<ElderCareHome>
       role: 'user',
       text: userMsg.text,
       timestamp: userMsg.timestamp,
+      metadata: msgMeta,
       syncStatus: 'pending',
     );
 
@@ -1638,6 +2065,10 @@ class _ElderCareHomeState extends State<ElderCareHome>
 
     if (proactiveAck != null) {
       final replyText = proactiveAck['response']?.toString() ?? "ശരി, ഞാൻ കുറിച്ചു വെച്ചിട്ടുണ്ട്.";
+      const proactiveMeta = {
+        'interaction_type': 'system_initiated',
+        'interaction_source': 'proactive_reminder',
+      };
       final assistantMsg = ChatMessage(
         elderId: elderId,
         sessionId: sessionId,
@@ -1653,6 +2084,7 @@ class _ElderCareHomeState extends State<ElderCareHome>
         role: 'assistant',
         text: replyText,
         timestamp: assistantMsg.timestamp,
+        metadata: proactiveMeta,
         syncStatus: 'synced',
       );
       if (mounted) {
@@ -1691,6 +2123,8 @@ class _ElderCareHomeState extends State<ElderCareHome>
           "elder_id": elderId,
           "session_id": sessionId,
           "message_id": userMsg.id,
+          "interaction_type": initialType,
+          "interaction_source": effectiveSource,
         }),
       ).timeout(const Duration(seconds: 35));
 
@@ -1726,6 +2160,7 @@ class _ElderCareHomeState extends State<ElderCareHome>
           text: assistantMsg.text,
           audioUrl: assistantMsg.audioUrl,
           timestamp: assistantMsg.timestamp,
+          metadata: msgMeta,
           syncStatus: 'synced',
         );
 
@@ -2128,6 +2563,8 @@ class _ElderCareHomeState extends State<ElderCareHome>
 
   @override
   void dispose() {
+    WidgetsBinding.instance.removeObserver(this);
+    _endCurrentSession(status: 'completed');
     _speechToken++;
     _reminderSubscription?.cancel();
     MedicationReminderService.instance.stopEvaluator();
@@ -2179,6 +2616,7 @@ class _ElderCareHomeState extends State<ElderCareHome>
                 if (isSpeaking) await stopSpeaking();
                 if (isListening) await speechToText.stop();
               } catch (_) {}
+              await _endCurrentSession(status: 'completed');
               widget.onLogout();
             },
             child: const Text("ലോഗ് ഔട്ട് (Log Out)", style: TextStyle(fontSize: 16, fontWeight: FontWeight.bold)),
@@ -2847,32 +3285,38 @@ class _ElderCareHomeState extends State<ElderCareHome>
                 children: [
                   // Prominent Microphone Button (Voice Speaking Feature)
                   GestureDetector(
+                    key: const Key('mic_button'),
                     onTap: toggleListening,
-                    child: AnimatedContainer(
-                      duration: const Duration(milliseconds: 250),
-                      width: 58,
-                      height: 58,
-                      decoration: BoxDecoration(
-                        color: isListening
-                            ? const Color(0xFFE53935)
-                            : const Color(0xFF72B8A7),
-                        shape: BoxShape.circle,
-                        boxShadow: [
-                          BoxShadow(
-                            color: (isListening
-                                    ? const Color(0xFFE53935)
-                                    : const Color(0xFF72B8A7))
-                                .withValues(alpha: isListening ? 0.45 : 0.28),
-                            blurRadius: isListening ? 16 : 8,
-                            spreadRadius: isListening ? 4 : 1,
-                            offset: const Offset(0, 4),
-                          ),
-                        ],
-                      ),
-                      child: Icon(
-                        isListening ? Icons.mic : Icons.mic_none,
-                        color: Colors.white,
-                        size: 28,
+                    child: Tooltip(
+                      message: isListening
+                          ? "സംസാരം നിർത്തുക (Stop Listening)"
+                          : "സംസാരിക്കുക (Speak via Microphone)",
+                      child: AnimatedContainer(
+                        duration: const Duration(milliseconds: 250),
+                        width: 58,
+                        height: 58,
+                        decoration: BoxDecoration(
+                          color: isListening
+                              ? const Color(0xFFE53935)
+                              : const Color(0xFF72B8A7),
+                          shape: BoxShape.circle,
+                          boxShadow: [
+                            BoxShadow(
+                              color: (isListening
+                                      ? const Color(0xFFE53935)
+                                      : const Color(0xFF72B8A7))
+                                  .withValues(alpha: isListening ? 0.45 : 0.28),
+                              blurRadius: isListening ? 16 : 8,
+                              spreadRadius: isListening ? 4 : 1,
+                              offset: const Offset(0, 4),
+                            ),
+                          ],
+                        ),
+                        child: Icon(
+                          isListening ? Icons.mic : Icons.mic_none,
+                          color: Colors.white,
+                          size: 28,
+                        ),
                       ),
                     ),
                   ),

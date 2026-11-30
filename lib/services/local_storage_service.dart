@@ -244,6 +244,32 @@ class LocalStorageService {
           CREATE INDEX IF NOT EXISTS idx_rem_hist_user_time 
           ON medication_reminder_history(user_id, scheduled_datetime);
         ''');
+
+        await db.execute('''
+          CREATE TABLE IF NOT EXISTS interaction_sessions (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            session_id TEXT NOT NULL,
+            elder_id TEXT NOT NULL,
+            start_time TEXT NOT NULL,
+            end_time TEXT,
+            duration REAL,
+            message_count INTEGER NOT NULL DEFAULT 0,
+            user_message_count INTEGER NOT NULL DEFAULT 0,
+            assistant_message_count INTEGER NOT NULL DEFAULT 0,
+            interaction_type TEXT NOT NULL DEFAULT 'user_initiated',
+            interaction_source TEXT NOT NULL DEFAULT 'unknown',
+            status TEXT NOT NULL DEFAULT 'active',
+            created_at TEXT NOT NULL,
+            updated_at TEXT NOT NULL,
+            sync_status TEXT NOT NULL DEFAULT 'pending',
+            UNIQUE(elder_id, session_id)
+          );
+        ''');
+
+        await db.execute('''
+          CREATE INDEX IF NOT EXISTS idx_local_interaction_sessions_elder_time 
+          ON interaction_sessions(elder_id, start_time);
+        ''');
       },
     );
 
@@ -352,6 +378,32 @@ class LocalStorageService {
       await _database!.execute('''
         CREATE INDEX IF NOT EXISTS idx_rem_hist_user_time 
         ON medication_reminder_history(user_id, scheduled_datetime);
+      ''');
+
+      await _database!.execute('''
+        CREATE TABLE IF NOT EXISTS interaction_sessions (
+          id INTEGER PRIMARY KEY AUTOINCREMENT,
+          session_id TEXT NOT NULL,
+          elder_id TEXT NOT NULL,
+          start_time TEXT NOT NULL,
+          end_time TEXT,
+          duration REAL,
+          message_count INTEGER NOT NULL DEFAULT 0,
+          user_message_count INTEGER NOT NULL DEFAULT 0,
+          assistant_message_count INTEGER NOT NULL DEFAULT 0,
+          interaction_type TEXT NOT NULL DEFAULT 'user_initiated',
+          interaction_source TEXT NOT NULL DEFAULT 'unknown',
+          status TEXT NOT NULL DEFAULT 'active',
+          created_at TEXT NOT NULL,
+          updated_at TEXT NOT NULL,
+          sync_status TEXT NOT NULL DEFAULT 'pending',
+          UNIQUE(elder_id, session_id)
+        );
+      ''');
+
+      await _database!.execute('''
+        CREATE INDEX IF NOT EXISTS idx_local_interaction_sessions_elder_time 
+        ON interaction_sessions(elder_id, start_time);
       ''');
     }
 
@@ -613,48 +665,62 @@ class LocalStorageService {
     try {
       final db = await getDatabase();
       final isoTimestamp = timestamp.toUtc().toIso8601String();
-      final metaJson = jsonEncode(metadata ?? {});
+      final metaMap = metadata ?? {};
+      final metaJson = jsonEncode(metaMap);
+      final nowIso = DateTime.now().toUtc().toIso8601String();
 
-      await db.insert(
-        'chat_messages',
-        {
-          'id': id,
-          'elder_id': elderId,
-          'session_id': sessionId,
-          'role': role,
-          'text': text,
-          'audio_url': audioUrl,
-          'timestamp': isoTimestamp,
-          'metadata_json': metaJson,
-          'sync_status': syncStatus,
-        },
-        conflictAlgorithm: sqflite.ConflictAlgorithm.replace,
-      );
-
-      // If message is pending sync, queue operation idempotently
-      if (syncStatus == 'pending') {
-        final opId = 'op_$id';
-        await db.insert(
-          'sync_queue',
+      await db.transaction((txn) async {
+        await txn.insert(
+          'chat_messages',
           {
-            'operation_id': opId,
+            'id': id,
             'elder_id': elderId,
-            'action': 'insert_message',
-            'entity_id': id,
-            'data_json': jsonEncode({
-              'session_id': sessionId,
-              'role': role,
-              'text': text,
-              'audio_url': audioUrl,
-              'metadata': metadata ?? {},
-            }),
-            'client_timestamp': isoTimestamp,
-            'retry_count': 0,
-            'status': 'pending',
+            'session_id': sessionId,
+            'role': role,
+            'text': text,
+            'audio_url': audioUrl,
+            'timestamp': isoTimestamp,
+            'metadata_json': metaJson,
+            'sync_status': syncStatus,
           },
           conflictAlgorithm: sqflite.ConflictAlgorithm.replace,
         );
-      }
+
+        await _upsertLocalSessionFromMessagesTxn(
+          txn,
+          elderId: elderId,
+          sessionId: sessionId,
+          fallbackStartIso: isoTimestamp,
+          interactionType: metaMap['interaction_type']?.toString(),
+          interactionSource: metaMap['interaction_source']?.toString(),
+          nowIso: nowIso,
+        );
+
+        // If message is pending sync, queue operation idempotently
+        if (syncStatus == 'pending') {
+          final opId = 'op_$id';
+          await txn.insert(
+            'sync_queue',
+            {
+              'operation_id': opId,
+              'elder_id': elderId,
+              'action': 'insert_message',
+              'entity_id': id,
+              'data_json': jsonEncode({
+                'session_id': sessionId,
+                'role': role,
+                'text': text,
+                'audio_url': audioUrl,
+                'metadata': metaMap,
+              }),
+              'client_timestamp': isoTimestamp,
+              'retry_count': 0,
+              'status': 'pending',
+            },
+            conflictAlgorithm: sqflite.ConflictAlgorithm.replace,
+          );
+        }
+      });
     } catch (e) {
       // Robust fallback to SharedPreferences if SQLite fails or on web
       debugPrint('SQLite saveChatMessage fallback: $e');
@@ -806,6 +872,7 @@ class LocalStorageService {
     try {
       final db = await getDatabase();
       await db.delete('chat_messages', where: 'elder_id = ?', whereArgs: [elderId]);
+      await db.delete('interaction_sessions', where: 'elder_id = ?', whereArgs: [elderId]);
       await db.delete('sync_queue', where: 'elder_id = ?', whereArgs: [elderId]);
     } catch (_) {}
 
@@ -813,6 +880,488 @@ class LocalStorageService {
       final prefs = await SharedPreferences.getInstance();
       await prefs.remove('$_keyOfflineMessagesPrefix$elderId');
     } catch (_) {}
+  }
+
+  // ---------------------------------------------------------------------------
+  // SESSION-LEVEL INTERACTION TRACKING (LOCAL SQLITE + OFFLINE SYNC)
+  // ---------------------------------------------------------------------------
+
+  static String _mergeLocalInteractionSource(String? existing, String? incoming) {
+    final ex = (existing ?? 'unknown').trim().toLowerCase();
+    final inc = (incoming ?? 'unknown').trim().toLowerCase();
+    if (inc.isEmpty || inc == 'unknown') return ex.isEmpty ? 'unknown' : ex;
+    if (ex.isEmpty || ex == 'unknown') return inc;
+    if (ex == inc) return ex;
+    return 'mixed';
+  }
+
+  static String _mergeLocalInteractionType(String? existing, String? incoming) {
+    final ex = (existing ?? '').trim().toLowerCase();
+    final inc = (incoming ?? '').trim().toLowerCase();
+    if (ex == 'system_initiated' || inc == 'system_initiated') {
+      return 'system_initiated';
+    }
+    return 'user_initiated';
+  }
+
+  static double? _computeDurationSeconds(String? startIso, String? endIso) {
+    if (startIso == null || endIso == null) return null;
+    try {
+      final start = DateTime.parse(startIso).toUtc();
+      final end = DateTime.parse(endIso).toUtc();
+      final secs = end.difference(start).inMilliseconds / 1000.0;
+      return secs < 0 ? 0.0 : double.parse(secs.toStringAsFixed(2));
+    } catch (_) {
+      return null;
+    }
+  }
+
+  static String _earlierIso(String? a, String? b) {
+    if (a == null || a.isEmpty) return b ?? DateTime.now().toUtc().toIso8601String();
+    if (b == null || b.isEmpty) return a;
+    try {
+      return DateTime.parse(a).toUtc().isBefore(DateTime.parse(b).toUtc()) ? a : b;
+    } catch (_) {
+      return a.compareTo(b) <= 0 ? a : b;
+    }
+  }
+
+  static String _laterIso(String? a, String? b) {
+    if (a == null || a.isEmpty) return b ?? DateTime.now().toUtc().toIso8601String();
+    if (b == null || b.isEmpty) return a;
+    try {
+      return DateTime.parse(a).toUtc().isAfter(DateTime.parse(b).toUtc()) ? a : b;
+    } catch (_) {
+      return a.compareTo(b) >= 0 ? a : b;
+    }
+  }
+
+  static Future<void> _upsertLocalSessionFromMessagesTxn(
+    sqflite.Transaction txn, {
+    required String elderId,
+    required String sessionId,
+    required String fallbackStartIso,
+    String? interactionType,
+    String? interactionSource,
+    required String nowIso,
+  }) async {
+    final aggRows = await txn.rawQuery('''
+      SELECT
+        COUNT(*) AS total_count,
+        COALESCE(SUM(CASE WHEN LOWER(role) = 'user' THEN 1 ELSE 0 END), 0) AS user_count,
+        COALESCE(SUM(CASE WHEN LOWER(role) IN ('assistant', 'model') THEN 1 ELSE 0 END), 0) AS assistant_count,
+        MIN(timestamp) AS min_ts,
+        MAX(timestamp) AS max_ts
+      FROM chat_messages
+      WHERE elder_id = ? AND session_id = ?
+    ''', [elderId, sessionId]);
+
+    final agg = aggRows.first;
+    final totalCount = (agg['total_count'] as int?) ?? 0;
+    final userCount = (agg['user_count'] as int?) ?? 0;
+    final assistantCount = (agg['assistant_count'] as int?) ?? 0;
+    final minTs = agg['min_ts']?.toString() ?? fallbackStartIso;
+    final maxTs = agg['max_ts']?.toString();
+
+    final existingRows = await txn.query(
+      'interaction_sessions',
+      where: 'elder_id = ? AND session_id = ?',
+      whereArgs: [elderId, sessionId],
+      limit: 1,
+    );
+
+    if (existingRows.isNotEmpty) {
+      final ex = existingRows.first;
+      final startTime = _earlierIso(ex['start_time']?.toString(), minTs);
+      final mergedType = interactionType != null
+          ? _mergeLocalInteractionType(ex['interaction_type']?.toString(), interactionType)
+          : (ex['interaction_type']?.toString() ?? 'user_initiated');
+      final mergedSource = _mergeLocalInteractionSource(
+        ex['interaction_source']?.toString(),
+        interactionSource,
+      );
+      String status = ex['status']?.toString() ?? 'active';
+      String? endTime = ex['end_time']?.toString();
+      double? duration = (ex['duration'] as num?)?.toDouble();
+
+      if (status != 'active' && maxTs != null) {
+        endTime = _laterIso(endTime, maxTs);
+        duration = _computeDurationSeconds(startTime, endTime);
+        if (status == 'incomplete' && userCount >= 1 && assistantCount >= 1) {
+          status = 'completed';
+        }
+      }
+
+      await txn.update(
+        'interaction_sessions',
+        {
+          'start_time': startTime,
+          'end_time': endTime,
+          'duration': duration,
+          'message_count': totalCount,
+          'user_message_count': userCount,
+          'assistant_message_count': assistantCount,
+          'interaction_type': mergedType,
+          'interaction_source': mergedSource,
+          'status': status,
+          'updated_at': nowIso,
+        },
+        where: 'elder_id = ? AND session_id = ?',
+        whereArgs: [elderId, sessionId],
+      );
+    } else {
+      await txn.rawInsert('''
+        INSERT INTO interaction_sessions (
+          session_id, elder_id, start_time, end_time, duration,
+          message_count, user_message_count, assistant_message_count,
+          interaction_type, interaction_source, status, created_at, updated_at, sync_status
+        )
+        VALUES (?, ?, ?, NULL, NULL, ?, ?, ?, ?, ?, 'active', ?, ?, 'pending')
+        ON CONFLICT(elder_id, session_id) DO NOTHING
+      ''', [
+        sessionId,
+        elderId,
+        minTs,
+        totalCount,
+        userCount,
+        assistantCount,
+        _mergeLocalInteractionType(null, interactionType),
+        _mergeLocalInteractionSource(null, interactionSource),
+        nowIso,
+        nowIso,
+      ]);
+    }
+  }
+
+  /// Starts or updates an interaction session locally and optionally syncs with backend.
+  static Future<void> startInteractionSession({
+    required String elderId,
+    required String sessionId,
+    DateTime? startTime,
+    String interactionType = 'user_initiated',
+    String interactionSource = 'unknown',
+    String? token,
+    String? baseUrl,
+    http.Client? httpClient,
+  }) async {
+    if (kIsWeb) return;
+    final startIso = (startTime ?? DateTime.now()).toUtc().toIso8601String();
+    final nowIso = DateTime.now().toUtc().toIso8601String();
+
+    try {
+      final db = await getDatabase();
+      await db.transaction((txn) async {
+        final existing = await txn.query(
+          'interaction_sessions',
+          where: 'elder_id = ? AND session_id = ?',
+          whereArgs: [elderId, sessionId],
+          limit: 1,
+        );
+        if (existing.isEmpty) {
+          await txn.rawInsert('''
+            INSERT INTO interaction_sessions (
+              session_id, elder_id, start_time, end_time, duration,
+              message_count, user_message_count, assistant_message_count,
+              interaction_type, interaction_source, status, created_at, updated_at, sync_status
+            )
+            VALUES (?, ?, ?, NULL, NULL, 0, 0, 0, ?, ?, 'active', ?, ?, 'pending')
+            ON CONFLICT(elder_id, session_id) DO NOTHING
+          ''', [
+            sessionId,
+            elderId,
+            startIso,
+            _mergeLocalInteractionType(null, interactionType),
+            _mergeLocalInteractionSource(null, interactionSource),
+            nowIso,
+            nowIso,
+          ]);
+        } else {
+          final ex = existing.first;
+          await txn.update(
+            'interaction_sessions',
+            {
+              'interaction_type': _mergeLocalInteractionType(
+                ex['interaction_type']?.toString(),
+                interactionType,
+              ),
+              'interaction_source': _mergeLocalInteractionSource(
+                ex['interaction_source']?.toString(),
+                interactionSource,
+              ),
+              'updated_at': nowIso,
+            },
+            where: 'elder_id = ? AND session_id = ?',
+            whereArgs: [elderId, sessionId],
+          );
+        }
+      });
+
+      if (token != null && token.isNotEmpty && baseUrl != null && baseUrl.isNotEmpty) {
+        final client = httpClient ?? http.Client();
+        try {
+          final resp = await client.post(
+            Uri.parse('$baseUrl/api/sessions/start'),
+            headers: {
+              'Content-Type': 'application/json',
+              'Authorization': 'Bearer $token',
+            },
+            body: jsonEncode({
+              'elder_id': elderId,
+              'session_id': sessionId,
+              'start_time': startIso,
+              'interaction_type': interactionType,
+              'interaction_source': interactionSource,
+            }),
+          ).timeout(const Duration(seconds: 10));
+
+          if (resp.statusCode == 200) {
+            await db.update(
+              'interaction_sessions',
+              {'sync_status': 'synced'},
+              where: 'elder_id = ? AND session_id = ?',
+              whereArgs: [elderId, sessionId],
+            );
+            return;
+          }
+        } catch (_) {
+          // Offline fallback handled below via sync_queue
+        } finally {
+          if (httpClient == null) client.close();
+        }
+      }
+
+      await db.insert(
+        'sync_queue',
+        {
+          'operation_id': 'op_start_${elderId}_$sessionId',
+          'elder_id': elderId,
+          'action': 'start_session',
+          'entity_id': sessionId,
+          'data_json': jsonEncode({
+            'session_id': sessionId,
+            'start_time': startIso,
+            'interaction_type': interactionType,
+            'interaction_source': interactionSource,
+          }),
+          'client_timestamp': startIso,
+          'retry_count': 0,
+          'status': 'pending',
+        },
+        conflictAlgorithm: sqflite.ConflictAlgorithm.replace,
+      );
+    } catch (e) {
+      debugPrint('LocalStorageService startInteractionSession error: $e');
+    }
+  }
+
+  /// Ends an interaction session locally (recording end_time, duration, status)
+  /// and syncs or queues the end_session operation idempotently.
+  static Future<void> endInteractionSession({
+    required String elderId,
+    required String sessionId,
+    String status = 'completed',
+    DateTime? endTime,
+    String? token,
+    String? baseUrl,
+    http.Client? httpClient,
+  }) async {
+    if (kIsWeb) return;
+    final endIso = (endTime ?? DateTime.now()).toUtc().toIso8601String();
+    final nowIso = DateTime.now().toUtc().toIso8601String();
+
+    try {
+      final db = await getDatabase();
+      bool hasSession = false;
+      String resolvedEnd = endIso;
+      String resolvedStatus = status;
+
+      await db.transaction((txn) async {
+        final existing = await txn.query(
+          'interaction_sessions',
+          where: 'elder_id = ? AND session_id = ?',
+          whereArgs: [elderId, sessionId],
+          limit: 1,
+        );
+        if (existing.isEmpty) {
+          return;
+        }
+        hasSession = true;
+        final ex = existing.first;
+        final startTime = ex['start_time']?.toString() ?? endIso;
+        resolvedEnd = _laterIso(endIso, startTime);
+        final duration = _computeDurationSeconds(startTime, resolvedEnd);
+        resolvedStatus = (ex['status'] == 'completed' && status == 'interrupted')
+            ? 'completed'
+            : status;
+
+        await txn.update(
+          'interaction_sessions',
+          {
+            'end_time': resolvedEnd,
+            'duration': duration,
+            'status': resolvedStatus,
+            'updated_at': nowIso,
+            'sync_status': 'pending',
+          },
+          where: 'elder_id = ? AND session_id = ?',
+          whereArgs: [elderId, sessionId],
+        );
+
+        await txn.insert(
+          'sync_queue',
+          {
+            'operation_id': 'op_end_${elderId}_$sessionId',
+            'elder_id': elderId,
+            'action': 'end_session',
+            'entity_id': sessionId,
+            'data_json': jsonEncode({
+              'session_id': sessionId,
+              'end_time': resolvedEnd,
+              'status': resolvedStatus,
+            }),
+            'client_timestamp': resolvedEnd,
+            'retry_count': 0,
+            'status': 'pending',
+          },
+          conflictAlgorithm: sqflite.ConflictAlgorithm.replace,
+        );
+      });
+
+      if (!hasSession) return;
+
+      if (token != null && token.isNotEmpty && baseUrl != null && baseUrl.isNotEmpty) {
+        final client = httpClient ?? http.Client();
+        try {
+          final resp = await client.post(
+            Uri.parse('$baseUrl/api/sessions/end'),
+            headers: {
+              'Content-Type': 'application/json',
+              'Authorization': 'Bearer $token',
+            },
+            body: jsonEncode({
+              'elder_id': elderId,
+              'session_id': sessionId,
+              'end_time': resolvedEnd,
+              'status': resolvedStatus,
+            }),
+          ).timeout(const Duration(seconds: 10));
+
+          if (resp.statusCode == 200) {
+            await db.delete(
+              'sync_queue',
+              where: 'operation_id = ?',
+              whereArgs: ['op_end_${elderId}_$sessionId'],
+            );
+            await db.update(
+              'interaction_sessions',
+              {'sync_status': 'synced'},
+              where: 'elder_id = ? AND session_id = ?',
+              whereArgs: [elderId, sessionId],
+            );
+          }
+        } catch (_) {
+          // Remains queued in sync_queue for duplicate-safe retry
+        } finally {
+          if (httpClient == null) client.close();
+        }
+      }
+    } catch (e) {
+      debugPrint('LocalStorageService endInteractionSession error: $e');
+    }
+  }
+
+  /// Marks any previous unclosed 'active' sessions as 'interrupted' on startup
+  /// (handling unexpected app closure) and queues idempotent backend updates.
+  static Future<int> recoverUnclosedSessions({
+    required String elderId,
+    required String currentSessionId,
+  }) async {
+    if (kIsWeb) return 0;
+    int recovered = 0;
+    final nowIso = DateTime.now().toUtc().toIso8601String();
+
+    try {
+      final db = await getDatabase();
+      await db.transaction((txn) async {
+        final staleRows = await txn.query(
+          'interaction_sessions',
+          where: "elder_id = ? AND status = 'active' AND session_id != ?",
+          whereArgs: [elderId, currentSessionId],
+        );
+
+        for (final row in staleRows) {
+          final sessId = row['session_id']?.toString() ?? '';
+          if (sessId.isEmpty) continue;
+          final startTime = row['start_time']?.toString() ?? nowIso;
+          final aggRows = await txn.rawQuery(
+            'SELECT MAX(timestamp) AS max_ts FROM chat_messages WHERE elder_id = ? AND session_id = ?',
+            [elderId, sessId],
+          );
+          final maxMsgTs = aggRows.isNotEmpty ? aggRows.first['max_ts']?.toString() : null;
+          final lastKnownEnd = _laterIso(maxMsgTs ?? row['updated_at']?.toString(), startTime);
+          final duration = _computeDurationSeconds(startTime, lastKnownEnd);
+
+          await txn.update(
+            'interaction_sessions',
+            {
+              'end_time': lastKnownEnd,
+              'duration': duration,
+              'status': 'interrupted',
+              'updated_at': nowIso,
+              'sync_status': 'pending',
+            },
+            where: 'elder_id = ? AND session_id = ?',
+            whereArgs: [elderId, sessId],
+          );
+
+          await txn.insert(
+            'sync_queue',
+            {
+              'operation_id': 'op_end_${elderId}_$sessId',
+              'elder_id': elderId,
+              'action': 'end_session',
+              'entity_id': sessId,
+              'data_json': jsonEncode({
+                'session_id': sessId,
+                'end_time': lastKnownEnd,
+                'status': 'interrupted',
+              }),
+              'client_timestamp': lastKnownEnd,
+              'retry_count': 0,
+              'status': 'pending',
+            },
+            conflictAlgorithm: sqflite.ConflictAlgorithm.replace,
+          );
+          recovered++;
+        }
+      });
+    } catch (e) {
+      debugPrint('LocalStorageService recoverUnclosedSessions error: $e');
+    }
+
+    return recovered;
+  }
+
+  /// Retrieves local interaction_sessions for an elder ordered by start_time DESC.
+  static Future<List<Map<String, dynamic>>> getInteractionSessions({
+    required String elderId,
+    int limit = 50,
+  }) async {
+    if (kIsWeb) return [];
+    try {
+      final db = await getDatabase();
+      final rows = await db.query(
+        'interaction_sessions',
+        where: 'elder_id = ?',
+        whereArgs: [elderId],
+        orderBy: 'start_time DESC',
+        limit: limit,
+      );
+      return rows.map((r) => Map<String, dynamic>.from(r)).toList();
+    } catch (e) {
+      debugPrint('LocalStorageService getInteractionSessions error: $e');
+      return [];
+    }
   }
 
   // ---------------------------------------------------------------------------
@@ -919,6 +1468,23 @@ class LocalStorageService {
             where: 'reminder_id = ?',
             whereArgs: [entityId],
           );
+          if (idStr.startsWith('op_start_${elderId}_')) {
+            final sessId = idStr.substring('op_start_${elderId}_'.length);
+            await db.update(
+              'interaction_sessions',
+              {'sync_status': 'synced'},
+              where: 'elder_id = ? AND session_id = ?',
+              whereArgs: [elderId, sessId],
+            );
+          } else if (idStr.startsWith('op_end_${elderId}_')) {
+            final sessId = idStr.substring('op_end_${elderId}_'.length);
+            await db.update(
+              'interaction_sessions',
+              {'sync_status': 'synced'},
+              where: 'elder_id = ? AND session_id = ?',
+              whereArgs: [elderId, sessId],
+            );
+          }
         }
 
         // Also clean up SharedPreferences queue if applicable

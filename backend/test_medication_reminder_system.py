@@ -25,8 +25,9 @@ from main import app
 class TestMedicationReminderSystem(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
-        # Mock TTS audio generation to prevent external network latency in test environment
+        # Mock TTS audio generation and background sentiment to prevent external network latency in test environment
         main._generate_tts_audio = AsyncMock(return_value=b"mock_audio_bytes")
+        main._analyze_sentiment_and_health = AsyncMock()
 
         cls.client = TestClient(app)
         cls.test_user_id = f"test_elder_{int(datetime.now().timestamp())}"

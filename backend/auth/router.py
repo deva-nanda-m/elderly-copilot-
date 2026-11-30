@@ -33,6 +33,9 @@ try:
         SyncBatchRequest,
         SyncBatchResponse,
         ChatMessageRecord,
+        InteractionSession,
+        StartSessionRequest,
+        EndSessionRequest,
         Medicine,
         MedicationLog,
     )
@@ -57,6 +60,9 @@ except (ImportError, ModuleNotFoundError):
         SyncBatchRequest,
         SyncBatchResponse,
         ChatMessageRecord,
+        InteractionSession,
+        StartSessionRequest,
+        EndSessionRequest,
         Medicine,
         MedicationLog,
     )
@@ -398,6 +404,87 @@ async def get_elder_chat_history(
 
     db = get_central_db()
     return db.get_chat_history(elder_id=elder_id, limit=limit)
+
+
+@router.post(
+    "/sessions/start",
+    response_model=InteractionSession,
+    summary="Start or resume an interaction session",
+    description="Idempotently creates or retrieves the single interaction_sessions record for (elder_id, session_id).",
+)
+async def start_interaction_session_endpoint(
+    payload: StartSessionRequest,
+    current_elder_id: str = Depends(get_current_elder_id),
+):
+    target_elder_id = payload.elder_id or current_elder_id
+    if current_elder_id != target_elder_id:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Access forbidden: cannot start a session for another elder.",
+        )
+
+    db = get_central_db()
+    return db.start_interaction_session(
+        elder_id=target_elder_id,
+        session_id=payload.session_id,
+        start_time=payload.start_time,
+        interaction_type=payload.interaction_type,
+        interaction_source=payload.interaction_source,
+    )
+
+
+@router.post(
+    "/sessions/end",
+    response_model=InteractionSession,
+    summary="End an interaction session",
+    description="Marks an interaction session as completed/interrupted, records end_time, and computes duration.",
+)
+async def end_interaction_session_endpoint(
+    payload: EndSessionRequest,
+    current_elder_id: str = Depends(get_current_elder_id),
+):
+    target_elder_id = payload.elder_id or current_elder_id
+    if current_elder_id != target_elder_id:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Access forbidden: cannot end a session for another elder.",
+        )
+
+    db = get_central_db()
+    session_obj = db.end_interaction_session(
+        elder_id=target_elder_id,
+        session_id=payload.session_id,
+        end_time=payload.end_time,
+        status=payload.status or "completed",
+    )
+    if not session_obj:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail=f"Interaction session '{payload.session_id}' not found.",
+        )
+    return session_obj
+
+
+@router.get(
+    "/elders/{elder_id}/sessions",
+    response_model=List[InteractionSession],
+    summary="Get elder interaction sessions",
+    description="Retrieves session-level interaction history records for an authorized elder.",
+)
+async def get_elder_interaction_sessions(
+    elder_id: str,
+    limit: int = 50,
+    status_filter: Optional[str] = None,
+    current_elder_id: str = Depends(get_current_elder_id),
+):
+    if current_elder_id != elder_id:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Access forbidden: cannot view another elder's interaction sessions.",
+        )
+
+    db = get_central_db()
+    return db.get_interaction_sessions(elder_id=elder_id, limit=limit, status=status_filter)
 
 
 @router.get(

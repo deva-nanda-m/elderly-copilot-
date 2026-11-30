@@ -23,6 +23,10 @@ from .schemas import (
     ElderProfile,
     ChatMessageRecord,
     ConversationSession,
+    InteractionSession,
+    InteractionType,
+    InteractionSource,
+    SessionStatus,
     Medicine,
     MedicationLog,
     MedicationReminderHistoryItem,
@@ -50,7 +54,7 @@ class CentralDatabase:
     with an automatic persistent SQLite mirror so the system runs cleanly in all environments.
     """
 
-    def __init__(self, mongo_uri: Optional[str] = None, sqlite_path: Optional[Path] = None):
+    def __init__(self, mongo_uri: Optional[str] = None, sqlite_path: Optional[Path] = None, auto_backfill: bool = True):
         self.mongo_uri = mongo_uri or os.getenv("MONGO_URI")
         self.sqlite_path = sqlite_path or DEFAULT_SQLITE_CENTRAL_PATH
         self.mongo_client = None
@@ -58,6 +62,8 @@ class CentralDatabase:
         self.using_mongo = False
 
         self._init_sqlite_schema()
+        if auto_backfill:
+            self.backfill_interaction_sessions()
         self._try_connect_mongo()
 
     def _try_connect_mongo(self):
@@ -267,6 +273,28 @@ class CentralDatabase:
                 );
             """)
             conn.execute("CREATE INDEX IF NOT EXISTS idx_rem_hist_user_time ON medication_reminder_history(user_id, scheduled_datetime);")
+            conn.execute("""
+                CREATE TABLE IF NOT EXISTS interaction_sessions (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    session_id TEXT NOT NULL,
+                    elder_id TEXT NOT NULL,
+                    start_time TEXT NOT NULL,
+                    end_time TEXT,
+                    duration REAL,
+                    message_count INTEGER NOT NULL DEFAULT 0,
+                    user_message_count INTEGER NOT NULL DEFAULT 0,
+                    assistant_message_count INTEGER NOT NULL DEFAULT 0,
+                    interaction_type TEXT NOT NULL DEFAULT 'user_initiated',
+                    interaction_source TEXT NOT NULL DEFAULT 'unknown',
+                    status TEXT NOT NULL DEFAULT 'active',
+                    created_at TEXT NOT NULL,
+                    updated_at TEXT NOT NULL,
+                    UNIQUE(elder_id, session_id),
+                    FOREIGN KEY (elder_id) REFERENCES elders(elder_id)
+                );
+            """)
+            conn.execute("CREATE INDEX IF NOT EXISTS idx_interaction_sessions_elder_time ON interaction_sessions(elder_id, start_time);")
+            conn.execute("CREATE INDEX IF NOT EXISTS idx_interaction_sessions_status ON interaction_sessions(elder_id, status);")
             conn.commit()
 
     # ==========================================================================
@@ -471,16 +499,611 @@ class CentralDatabase:
             return ElderProfile(**data)
 
     # ==========================================================================
-    # CHAT MESSAGES & HISTORY
+    # CHAT MESSAGES, HISTORY & INTERACTION SESSIONS
     # ==========================================================================
 
-    def save_chat_message(self, message: ChatMessageRecord):
-        """Persists a chat message in the central database."""
+    @staticmethod
+    def _parse_iso_dt(ts: Optional[str]) -> Optional[datetime]:
+        """Parses an ISO-8601 timestamp safely into a timezone-aware UTC datetime."""
+        if not ts or not isinstance(ts, str):
+            return None
+        try:
+            cleaned = ts.strip()
+            if cleaned.endswith("Z"):
+                cleaned = cleaned[:-1] + "+00:00"
+            dt = datetime.fromisoformat(cleaned)
+            if dt.tzinfo is None:
+                dt = dt.replace(tzinfo=timezone.utc)
+            return dt.astimezone(timezone.utc)
+        except Exception:
+            return None
+
+    @classmethod
+    def _earlier_iso(cls, ts_a: Optional[str], ts_b: Optional[str]) -> str:
+        """Returns the chronologically earlier ISO timestamp."""
+        if not ts_a:
+            return ts_b or datetime.now(timezone.utc).isoformat()
+        if not ts_b:
+            return ts_a
+        dt_a = cls._parse_iso_dt(ts_a)
+        dt_b = cls._parse_iso_dt(ts_b)
+        if dt_a and dt_b:
+            return ts_a if dt_a <= dt_b else ts_b
+        return min(ts_a, ts_b)
+
+    @classmethod
+    def _later_iso(cls, ts_a: Optional[str], ts_b: Optional[str]) -> Optional[str]:
+        """Returns the chronologically later ISO timestamp."""
+        if not ts_a:
+            return ts_b
+        if not ts_b:
+            return ts_a
+        dt_a = cls._parse_iso_dt(ts_a)
+        dt_b = cls._parse_iso_dt(ts_b)
+        if dt_a and dt_b:
+            return ts_a if dt_a >= dt_b else ts_b
+        return max(ts_a, ts_b)
+
+    @classmethod
+    def _compute_duration_seconds(cls, start_iso: str, end_iso: Optional[str]) -> Optional[float]:
+        """Computes non-negative session duration in seconds between start and end timestamps."""
+        if not start_iso or not end_iso:
+            return None
+        dt_start = cls._parse_iso_dt(start_iso)
+        dt_end = cls._parse_iso_dt(end_iso)
+        if not dt_start or not dt_end:
+            return None
+        return round(max(0.0, (dt_end - dt_start).total_seconds()), 2)
+
+    @staticmethod
+    def _normalize_interaction_type(value: Optional[str]) -> str:
+        val = (value or "").strip().lower()
+        if val in (InteractionType.SYSTEM_INITIATED.value, "system", "proactive"):
+            return InteractionType.SYSTEM_INITIATED.value
+        return InteractionType.USER_INITIATED.value
+
+    @staticmethod
+    def _normalize_interaction_source(value: Optional[str]) -> str:
+        val = (value or "").strip().lower()
+        valid = {
+            InteractionSource.VOICE.value,
+            InteractionSource.TEXT.value,
+            InteractionSource.OCR.value,
+            InteractionSource.PROACTIVE_REMINDER.value,
+            InteractionSource.MIXED.value,
+            InteractionSource.UNKNOWN.value,
+        }
+        if val in valid:
+            return val
+        return InteractionSource.UNKNOWN.value
+
+    @classmethod
+    def _merge_interaction_source(cls, existing: Optional[str], incoming: Optional[str]) -> str:
+        ex = cls._normalize_interaction_source(existing)
+        inc = cls._normalize_interaction_source(incoming)
+        if inc == InteractionSource.UNKNOWN.value:
+            return ex
+        if ex == InteractionSource.UNKNOWN.value:
+            return inc
+        if ex == inc:
+            return ex
+        return InteractionSource.MIXED.value
+
+    @classmethod
+    def _merge_interaction_type(cls, existing: Optional[str], incoming: Optional[str]) -> str:
+        ex = (existing or "").strip().lower()
+        inc = (incoming or "").strip().lower()
+        if ex == InteractionType.SYSTEM_INITIATED.value or inc == InteractionType.SYSTEM_INITIATED.value:
+            return InteractionType.SYSTEM_INITIATED.value
+        return InteractionType.USER_INITIATED.value
+
+    @staticmethod
+    def _normalize_session_status(value: Optional[str]) -> str:
+        val = (value or "").strip().lower()
+        valid = {
+            SessionStatus.ACTIVE.value,
+            SessionStatus.COMPLETED.value,
+            SessionStatus.INTERRUPTED.value,
+            SessionStatus.INCOMPLETE.value,
+        }
+        return val if val in valid else SessionStatus.COMPLETED.value
+
+    def _mirror_session_to_mongo(self, session: InteractionSession):
+        if self.using_mongo and self.mongo_db is not None:
+            self.mongo_db.interaction_sessions.replace_one(
+                {"elder_id": session.elder_id, "session_id": session.session_id},
+                session.model_dump(),
+                upsert=True,
+            )
+
+    def _upsert_session_from_messages_conn(
+        self,
+        conn: sqlite3.Connection,
+        elder_id: str,
+        session_id: str,
+        fallback_start_time: str,
+        interaction_type: Optional[str] = None,
+        interaction_source: Optional[str] = None,
+        now_iso: Optional[str] = None,
+    ) -> InteractionSession:
+        """
+        Recomputes message counts from chat_messages inside the active transaction
+        and upserts the single interaction_sessions record for (elder_id, session_id).
+        """
+        now_iso = now_iso or datetime.now(timezone.utc).isoformat()
+        conn.row_factory = sqlite3.Row
+
+        agg = conn.execute("""
+            SELECT
+                COUNT(*) AS total_count,
+                COALESCE(SUM(CASE WHEN LOWER(role) = 'user' THEN 1 ELSE 0 END), 0) AS user_count,
+                COALESCE(SUM(CASE WHEN LOWER(role) IN ('assistant', 'model') THEN 1 ELSE 0 END), 0) AS assistant_count,
+                MIN(timestamp) AS min_ts,
+                MAX(timestamp) AS max_ts
+            FROM chat_messages
+            WHERE elder_id = ? AND session_id = ?
+        """, (elder_id, session_id)).fetchone()
+
+        total_count = int(agg["total_count"] or 0)
+        user_count = int(agg["user_count"] or 0)
+        assistant_count = int(agg["assistant_count"] or 0)
+        min_ts = agg["min_ts"] or fallback_start_time
+        max_ts = agg["max_ts"]
+
+        existing_row = conn.execute(
+            "SELECT * FROM interaction_sessions WHERE elder_id = ? AND session_id = ?",
+            (elder_id, session_id),
+        ).fetchone()
+
+        if existing_row:
+            start_time = self._earlier_iso(existing_row["start_time"], min_ts)
+            merged_type = (
+                self._merge_interaction_type(existing_row["interaction_type"], interaction_type)
+                if interaction_type
+                else existing_row["interaction_type"]
+            )
+            merged_source = self._merge_interaction_source(existing_row["interaction_source"], interaction_source)
+            status = existing_row["status"]
+            end_time = existing_row["end_time"]
+            duration = existing_row["duration"]
+            created_at = existing_row["created_at"]
+
+            if status in (SessionStatus.COMPLETED.value, SessionStatus.INTERRUPTED.value, SessionStatus.INCOMPLETE.value):
+                # If an offline message synced after session ended, ensure end_time/duration reflect it
+                if max_ts:
+                    end_time = self._later_iso(end_time, max_ts)
+                    duration = self._compute_duration_seconds(start_time, end_time)
+                if status == SessionStatus.INCOMPLETE.value and user_count >= 1 and assistant_count >= 1:
+                    status = SessionStatus.COMPLETED.value
+        else:
+            start_time = min_ts or fallback_start_time
+            merged_type = self._normalize_interaction_type(interaction_type)
+            merged_source = self._normalize_interaction_source(interaction_source)
+            status = SessionStatus.ACTIVE.value
+            end_time = None
+            duration = None
+            created_at = now_iso
+
+        conn.execute("""
+            INSERT INTO interaction_sessions (
+                session_id, elder_id, start_time, end_time, duration,
+                message_count, user_message_count, assistant_message_count,
+                interaction_type, interaction_source, status, created_at, updated_at
+            )
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            ON CONFLICT(elder_id, session_id) DO UPDATE SET
+                start_time = excluded.start_time,
+                end_time = excluded.end_time,
+                duration = excluded.duration,
+                message_count = excluded.message_count,
+                user_message_count = excluded.user_message_count,
+                assistant_message_count = excluded.assistant_message_count,
+                interaction_type = excluded.interaction_type,
+                interaction_source = excluded.interaction_source,
+                status = excluded.status,
+                updated_at = excluded.updated_at
+        """, (
+            session_id,
+            elder_id,
+            start_time,
+            end_time,
+            duration,
+            total_count,
+            user_count,
+            assistant_count,
+            merged_type,
+            merged_source,
+            status,
+            created_at,
+            now_iso,
+        ))
+
+        row = conn.execute(
+            "SELECT * FROM interaction_sessions WHERE elder_id = ? AND session_id = ?",
+            (elder_id, session_id),
+        ).fetchone()
+        return InteractionSession(**dict(row))
+
+    def start_interaction_session(
+        self,
+        elder_id: str,
+        session_id: str,
+        start_time: Optional[str] = None,
+        interaction_type: Optional[str] = None,
+        interaction_source: Optional[str] = None,
+        conn: Optional[sqlite3.Connection] = None,
+    ) -> InteractionSession:
+        """
+        Idempotently starts or retrieves the single interaction_sessions record
+        for (elder_id, session_id). Never creates duplicate rows.
+        """
+        now_iso = datetime.now(timezone.utc).isoformat()
+        resolved_start = start_time or now_iso
+        norm_type = self._normalize_interaction_type(interaction_type) if interaction_type else None
+        norm_source = self._normalize_interaction_source(interaction_source) if interaction_source else None
+
+        def _exec(active_conn: sqlite3.Connection) -> InteractionSession:
+            active_conn.row_factory = sqlite3.Row
+            existing = active_conn.execute(
+                "SELECT * FROM interaction_sessions WHERE elder_id = ? AND session_id = ?",
+                (elder_id, session_id),
+            ).fetchone()
+
+            if existing:
+                eff_start = self._earlier_iso(existing["start_time"], resolved_start)
+                eff_type = self._merge_interaction_type(existing["interaction_type"], norm_type) if norm_type else existing["interaction_type"]
+                eff_source = self._merge_interaction_source(existing["interaction_source"], norm_source)
+                active_conn.execute("""
+                    UPDATE interaction_sessions
+                    SET start_time = ?, interaction_type = ?, interaction_source = ?, updated_at = ?
+                    WHERE elder_id = ? AND session_id = ?
+                """, (eff_start, eff_type, eff_source, now_iso, elder_id, session_id))
+            else:
+                agg = active_conn.execute("""
+                    SELECT
+                        COUNT(*) AS total_count,
+                        COALESCE(SUM(CASE WHEN LOWER(role) = 'user' THEN 1 ELSE 0 END), 0) AS user_count,
+                        COALESCE(SUM(CASE WHEN LOWER(role) IN ('assistant', 'model') THEN 1 ELSE 0 END), 0) AS assistant_count,
+                        MIN(timestamp) AS min_ts
+                    FROM chat_messages
+                    WHERE elder_id = ? AND session_id = ?
+                """, (elder_id, session_id)).fetchone()
+                total_count = int(agg["total_count"] or 0)
+                user_count = int(agg["user_count"] or 0)
+                assistant_count = int(agg["assistant_count"] or 0)
+                eff_start = self._earlier_iso(agg["min_ts"], resolved_start) if agg["min_ts"] else resolved_start
+
+                active_conn.execute("""
+                    INSERT INTO interaction_sessions (
+                        session_id, elder_id, start_time, end_time, duration,
+                        message_count, user_message_count, assistant_message_count,
+                        interaction_type, interaction_source, status, created_at, updated_at
+                    )
+                    VALUES (?, ?, ?, NULL, NULL, ?, ?, ?, ?, ?, ?, ?, ?)
+                    ON CONFLICT(elder_id, session_id) DO NOTHING
+                """, (
+                    session_id,
+                    elder_id,
+                    eff_start,
+                    total_count,
+                    user_count,
+                    assistant_count,
+                    norm_type or InteractionType.USER_INITIATED.value,
+                    norm_source or InteractionSource.UNKNOWN.value,
+                    SessionStatus.ACTIVE.value,
+                    now_iso,
+                    now_iso,
+                ))
+
+            row = active_conn.execute(
+                "SELECT * FROM interaction_sessions WHERE elder_id = ? AND session_id = ?",
+                (elder_id, session_id),
+            ).fetchone()
+            return InteractionSession(**dict(row))
+
+        if conn is not None:
+            session_obj = _exec(conn)
+        else:
+            with sqlite3.connect(str(self.sqlite_path), timeout=15.0) as local_conn:
+                local_conn.execute("BEGIN IMMEDIATE")
+                session_obj = _exec(local_conn)
+                local_conn.commit()
+
+        self._mirror_session_to_mongo(session_obj)
+        return session_obj
+
+    def end_interaction_session(
+        self,
+        elder_id: str,
+        session_id: str,
+        end_time: Optional[str] = None,
+        status: str = SessionStatus.COMPLETED.value,
+        conn: Optional[sqlite3.Connection] = None,
+    ) -> Optional[InteractionSession]:
+        """
+        Ends an interaction session (completed, interrupted, or incomplete),
+        recording end_time and computing duration in seconds. Idempotent.
+        """
+        now_iso = datetime.now(timezone.utc).isoformat()
+        target_status = self._normalize_session_status(status)
+        if target_status == SessionStatus.ACTIVE.value:
+            target_status = SessionStatus.COMPLETED.value
+
+        def _exec(active_conn: sqlite3.Connection) -> Optional[InteractionSession]:
+            active_conn.row_factory = sqlite3.Row
+            existing = active_conn.execute(
+                "SELECT * FROM interaction_sessions WHERE elder_id = ? AND session_id = ?",
+                (elder_id, session_id),
+            ).fetchone()
+
+            agg = active_conn.execute("""
+                SELECT
+                    COUNT(*) AS total_count,
+                    COALESCE(SUM(CASE WHEN LOWER(role) = 'user' THEN 1 ELSE 0 END), 0) AS user_count,
+                    COALESCE(SUM(CASE WHEN LOWER(role) IN ('assistant', 'model') THEN 1 ELSE 0 END), 0) AS assistant_count,
+                    MIN(timestamp) AS min_ts,
+                    MAX(timestamp) AS max_ts
+                FROM chat_messages
+                WHERE elder_id = ? AND session_id = ?
+            """, (elder_id, session_id)).fetchone()
+
+            total_count = int(agg["total_count"] or 0)
+            user_count = int(agg["user_count"] or 0)
+            assistant_count = int(agg["assistant_count"] or 0)
+            min_ts = agg["min_ts"]
+            max_ts = agg["max_ts"]
+
+            if not existing:
+                if total_count == 0 and not end_time:
+                    return None
+                start_time = min_ts or end_time or now_iso
+                resolved_end = self._later_iso(end_time or now_iso, max_ts) or start_time
+                resolved_end = self._later_iso(resolved_end, start_time) or start_time
+                duration = self._compute_duration_seconds(start_time, resolved_end)
+                active_conn.execute("""
+                    INSERT INTO interaction_sessions (
+                        session_id, elder_id, start_time, end_time, duration,
+                        message_count, user_message_count, assistant_message_count,
+                        interaction_type, interaction_source, status, created_at, updated_at
+                    )
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    ON CONFLICT(elder_id, session_id) DO NOTHING
+                """, (
+                    session_id,
+                    elder_id,
+                    start_time,
+                    resolved_end,
+                    duration,
+                    total_count,
+                    user_count,
+                    assistant_count,
+                    InteractionType.USER_INITIATED.value,
+                    InteractionSource.UNKNOWN.value,
+                    target_status,
+                    now_iso,
+                    now_iso,
+                ))
+            else:
+                start_time = self._earlier_iso(existing["start_time"], min_ts) if min_ts else existing["start_time"]
+                # Idempotency guard: if already completed, keep existing end_time unless newer message arrived
+                resolved_status = target_status
+                if existing["status"] == SessionStatus.COMPLETED.value and resolved_status == SessionStatus.INTERRUPTED.value:
+                    resolved_status = SessionStatus.COMPLETED.value
+
+                candidate_end = end_time or now_iso
+                if existing["status"] == SessionStatus.COMPLETED.value and existing["end_time"] and not end_time:
+                    candidate_end = existing["end_time"]
+
+                resolved_end = self._later_iso(candidate_end, max_ts)
+                resolved_end = self._later_iso(resolved_end, start_time) or start_time
+                duration = self._compute_duration_seconds(start_time, resolved_end)
+
+                active_conn.execute("""
+                    UPDATE interaction_sessions
+                    SET start_time = ?,
+                        end_time = ?,
+                        duration = ?,
+                        message_count = ?,
+                        user_message_count = ?,
+                        assistant_message_count = ?,
+                        status = ?,
+                        updated_at = ?
+                    WHERE elder_id = ? AND session_id = ?
+                """, (
+                    start_time,
+                    resolved_end,
+                    duration,
+                    total_count,
+                    user_count,
+                    assistant_count,
+                    resolved_status,
+                    now_iso,
+                    elder_id,
+                    session_id,
+                ))
+
+            row = active_conn.execute(
+                "SELECT * FROM interaction_sessions WHERE elder_id = ? AND session_id = ?",
+                (elder_id, session_id),
+            ).fetchone()
+            return InteractionSession(**dict(row)) if row else None
+
+        if conn is not None:
+            session_obj = _exec(conn)
+        else:
+            with sqlite3.connect(str(self.sqlite_path), timeout=15.0) as local_conn:
+                local_conn.execute("BEGIN IMMEDIATE")
+                session_obj = _exec(local_conn)
+                local_conn.commit()
+
+        if session_obj is not None:
+            self._mirror_session_to_mongo(session_obj)
+        return session_obj
+
+    def get_interaction_session(self, elder_id: str, session_id: str) -> Optional[InteractionSession]:
+        """Retrieves a single interaction session for (elder_id, session_id)."""
+        with sqlite3.connect(str(self.sqlite_path), timeout=15.0) as conn:
+            conn.row_factory = sqlite3.Row
+            row = conn.execute(
+                "SELECT * FROM interaction_sessions WHERE elder_id = ? AND session_id = ?",
+                (elder_id, session_id),
+            ).fetchone()
+            return InteractionSession(**dict(row)) if row else None
+
+    def get_interaction_sessions(
+        self,
+        elder_id: str,
+        limit: int = 50,
+        status: Optional[str] = None,
+    ) -> List[InteractionSession]:
+        """Lists interaction sessions for an elder ordered by most recent start_time."""
+        with sqlite3.connect(str(self.sqlite_path), timeout=15.0) as conn:
+            conn.row_factory = sqlite3.Row
+            if status:
+                rows = conn.execute("""
+                    SELECT * FROM interaction_sessions
+                    WHERE elder_id = ? AND status = ?
+                    ORDER BY start_time DESC
+                    LIMIT ?
+                """, (elder_id, status, limit)).fetchall()
+            else:
+                rows = conn.execute("""
+                    SELECT * FROM interaction_sessions
+                    WHERE elder_id = ?
+                    ORDER BY start_time DESC
+                    LIMIT ?
+                """, (elder_id, limit)).fetchall()
+            return [InteractionSession(**dict(r)) for r in rows]
+
+    def backfill_interaction_sessions(self) -> Dict[str, int]:
+        """
+        Idempotently backfills interaction_sessions from existing chat_messages
+        grouped by (elder_id, session_id). Never modifies chat_messages and
+        never duplicates or overwrites existing interaction_sessions records.
+        """
+        now_iso = datetime.now(timezone.utc).isoformat()
+        inserted = 0
+        skipped = 0
+
+        with sqlite3.connect(str(self.sqlite_path), timeout=15.0) as conn:
+            conn.row_factory = sqlite3.Row
+            conn.execute("BEGIN IMMEDIATE")
+
+            existing_keys = {
+                (r["elder_id"], r["session_id"])
+                for r in conn.execute("SELECT elder_id, session_id FROM interaction_sessions").fetchall()
+            }
+
+            groups = conn.execute("""
+                SELECT
+                    elder_id,
+                    session_id,
+                    COUNT(*) AS total_count,
+                    COALESCE(SUM(CASE WHEN LOWER(role) = 'user' THEN 1 ELSE 0 END), 0) AS user_count,
+                    COALESCE(SUM(CASE WHEN LOWER(role) IN ('assistant', 'model') THEN 1 ELSE 0 END), 0) AS assistant_count,
+                    COALESCE(SUM(CASE WHEN LOWER(role) = 'system' THEN 1 ELSE 0 END), 0) AS system_count,
+                    MIN(timestamp) AS min_ts,
+                    MAX(timestamp) AS max_ts
+                FROM chat_messages
+                GROUP BY elder_id, session_id
+            """).fetchall()
+
+            for g in groups:
+                elder_id = g["elder_id"]
+                session_id = g["session_id"]
+                if (elder_id, session_id) in existing_keys:
+                    skipped += 1
+                    continue
+
+                total_count = int(g["total_count"] or 0)
+                user_count = int(g["user_count"] or 0)
+                assistant_count = int(g["assistant_count"] or 0)
+                system_count = int(g["system_count"] or 0)
+                start_time = g["min_ts"] or now_iso
+                end_time = g["max_ts"] or start_time
+                duration = self._compute_duration_seconds(start_time, end_time)
+
+                # Extract interaction_type and interaction_source from metadata_json if present
+                meta_rows = conn.execute(
+                    "SELECT role, metadata_json FROM chat_messages WHERE elder_id = ? AND session_id = ? ORDER BY timestamp ASC",
+                    (elder_id, session_id),
+                ).fetchall()
+
+                inferred_type = (
+                    InteractionType.SYSTEM_INITIATED.value
+                    if system_count > 0
+                    else InteractionType.USER_INITIATED.value
+                )
+                inferred_source = InteractionSource.UNKNOWN.value
+
+                for mr in meta_rows:
+                    raw_meta = mr["metadata_json"]
+                    if not raw_meta:
+                        continue
+                    try:
+                        meta = json.loads(raw_meta) if isinstance(raw_meta, str) else raw_meta
+                    except Exception:
+                        meta = {}
+                    if isinstance(meta, dict):
+                        if meta.get("interaction_type"):
+                            inferred_type = self._merge_interaction_type(inferred_type, meta.get("interaction_type"))
+                        if meta.get("interaction_source"):
+                            inferred_source = self._merge_interaction_source(inferred_source, meta.get("interaction_source"))
+
+                # Mark historical sessions completed ONLY when two-way exchange data supports it
+                if user_count >= 1 and (assistant_count >= 1 or system_count >= 1):
+                    status = SessionStatus.COMPLETED.value
+                else:
+                    status = SessionStatus.INCOMPLETE.value
+
+                cur = conn.execute("""
+                    INSERT OR IGNORE INTO interaction_sessions (
+                        session_id, elder_id, start_time, end_time, duration,
+                        message_count, user_message_count, assistant_message_count,
+                        interaction_type, interaction_source, status, created_at, updated_at
+                    )
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """, (
+                    session_id,
+                    elder_id,
+                    start_time,
+                    end_time,
+                    duration,
+                    total_count,
+                    user_count,
+                    assistant_count,
+                    inferred_type,
+                    inferred_source,
+                    status,
+                    now_iso,
+                    now_iso,
+                ))
+                if cur.rowcount > 0:
+                    inserted += 1
+
+            conn.commit()
+
+        return {
+            "total_groups": len(groups),
+            "inserted": inserted,
+            "skipped": skipped,
+        }
+
+    def save_chat_message(self, message: ChatMessageRecord, conn: Optional[sqlite3.Connection] = None):
+        """
+        Persists a chat message in chat_messages and atomically creates or updates
+        the corresponding single interaction_sessions record for (elder_id, session_id).
+        """
         if self.using_mongo and self.mongo_db is not None:
             self.mongo_db.chat_messages.replace_one({"id": message.id}, message.model_dump(), upsert=True)
 
-        with sqlite3.connect(str(self.sqlite_path), timeout=15.0) as conn:
-            conn.execute("""
+        now_iso = datetime.now(timezone.utc).isoformat()
+        meta = message.metadata if isinstance(message.metadata, dict) else {}
+        msg_type = meta.get("interaction_type")
+        msg_source = meta.get("interaction_source")
+
+        def _exec(active_conn: sqlite3.Connection) -> InteractionSession:
+            active_conn.execute("""
                 INSERT OR REPLACE INTO chat_messages 
                 (id, elder_id, session_id, role, text, audio_url, timestamp, metadata_json)
                 VALUES (?, ?, ?, ?, ?, ?, ?, ?)
@@ -492,9 +1115,27 @@ class CentralDatabase:
                 message.text,
                 message.audio_url,
                 message.timestamp,
-                json.dumps(message.metadata),
+                json.dumps(meta),
             ))
-            conn.commit()
+            return self._upsert_session_from_messages_conn(
+                conn=active_conn,
+                elder_id=message.elder_id,
+                session_id=message.session_id,
+                fallback_start_time=message.timestamp,
+                interaction_type=msg_type,
+                interaction_source=msg_source,
+                now_iso=now_iso,
+            )
+
+        if conn is not None:
+            session_obj = _exec(conn)
+        else:
+            with sqlite3.connect(str(self.sqlite_path), timeout=15.0) as local_conn:
+                local_conn.execute("BEGIN IMMEDIATE")
+                session_obj = _exec(local_conn)
+                local_conn.commit()
+
+        self._mirror_session_to_mongo(session_obj)
 
     def get_chat_history(self, elder_id: str, limit: int = 50) -> List[ChatMessageRecord]:
         """Retrieves latest chat history for an elder."""
@@ -649,16 +1290,41 @@ class CentralDatabase:
                 try:
                     if op.action.value == "insert_message":
                         data = op.data
+                        raw_role = str(data.get("role", "user")).strip().lower()
+                        if raw_role == "model":
+                            raw_role = "assistant"
                         msg = ChatMessageRecord(
                             id=op.entity_id,
                             elder_id=elder_id,
                             session_id=data.get("session_id", "default_session"),
-                            role=data.get("role", "user"),
+                            role=raw_role,
                             text=data.get("text", ""),
                             audio_url=data.get("audio_url"),
                             timestamp=op.client_timestamp,
+                            metadata=data.get("metadata") if isinstance(data.get("metadata"), dict) else {},
                         )
-                        self.save_chat_message(msg)
+                        self.save_chat_message(msg, conn=conn)
+
+                    elif op.action.value == "start_session":
+                        data = op.data
+                        self.start_interaction_session(
+                            elder_id=elder_id,
+                            session_id=data.get("session_id") or op.entity_id,
+                            start_time=data.get("start_time") or op.client_timestamp,
+                            interaction_type=data.get("interaction_type"),
+                            interaction_source=data.get("interaction_source"),
+                            conn=conn,
+                        )
+
+                    elif op.action.value == "end_session":
+                        data = op.data
+                        self.end_interaction_session(
+                            elder_id=elder_id,
+                            session_id=data.get("session_id") or op.entity_id,
+                            end_time=data.get("end_time") or op.client_timestamp,
+                            status=data.get("status", SessionStatus.COMPLETED.value),
+                            conn=conn,
+                        )
 
                     elif op.action.value == "log_medication":
                         data = op.data

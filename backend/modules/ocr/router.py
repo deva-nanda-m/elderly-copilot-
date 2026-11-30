@@ -937,6 +937,8 @@ async def analyze_medicine_image(
     question: Optional[str] = Form(None),
     elder_id: Optional[str] = Form("default_elder"),
     session_id: Optional[str] = Form(None),
+    message_id: Optional[str] = Form(None),
+    interaction_source: Optional[str] = Form("ocr"),
     authorization: Optional[str] = Header(None),
 ):
     """
@@ -1100,6 +1102,44 @@ async def analyze_medicine_image(
         except Exception as tts_err:
             logger.warning("Pre-generating OCR audio warning: %s", tts_err)
 
+        # 11. Persist OCR interaction messages & update interaction_sessions
+        now_iso = datetime.now(timezone.utc).isoformat()
+        ocr_assistant_id = (
+            f"{message_id}_a"
+            if message_id
+            else f"msg_{active_elder}_{active_session}_ocr_{audio_id}_a"
+        )
+        try:
+            from backend.database.schemas import ChatMessageRecord, MessageRole
+            db = get_central_db()
+            ocr_meta = {
+                "interaction_type": "user_initiated",
+                "interaction_source": interaction_source or "ocr",
+            }
+            if message_id:
+                user_prompt_text = f"📷 {question.strip()}" if question and question.strip() else "📷 ഈ മരുന്ന് ഏതാണ്? എന്തിനുള്ളതാണ്?"
+                db.save_chat_message(ChatMessageRecord(
+                    id=message_id,
+                    elder_id=active_elder,
+                    session_id=active_session,
+                    role=MessageRole.USER,
+                    text=user_prompt_text,
+                    timestamp=now_iso,
+                    metadata=ocr_meta,
+                ))
+            db.save_chat_message(ChatMessageRecord(
+                id=ocr_assistant_id,
+                elder_id=active_elder,
+                session_id=active_session,
+                role=MessageRole.ASSISTANT,
+                text=spoken_response,
+                audio_url=audio_url,
+                timestamp=now_iso,
+                metadata=ocr_meta,
+            ))
+        except Exception as persist_err:
+            logger.warning("Failed to record OCR interaction session: %s", persist_err)
+
         return {
             "success": True,
             "response": spoken_response,
@@ -1107,6 +1147,7 @@ async def analyze_medicine_image(
             "text": spoken_response,
             "spoken_response": spoken_response,
             "audio_url": audio_url,
+            "message_id": ocr_assistant_id,
             "ocr_text": full_text,
             "extracted_info": extracted.to_dict(),
             "matched_medicine": {
