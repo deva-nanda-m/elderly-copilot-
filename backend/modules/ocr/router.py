@@ -28,10 +28,19 @@ from .medicine_extractor import ExtractedMedicineInfo, default_medicine_extracto
 from .ocr_service import default_ocr_service
 
 try:
-    from ddi_checker import check_interactions
+    from modules.ddi_service import (
+        DDIDatabaseError,
+        check_interactions,
+        evaluate_interaction_query,
+        extract_medicine_from_interaction_query,
+    )
 except ImportError:
-    def check_interactions(new_med, existing_meds):
-        return []
+    from backend.modules.ddi_service import (
+        DDIDatabaseError,
+        check_interactions,
+        evaluate_interaction_query,
+        extract_medicine_from_interaction_query,
+    )
 
 try:
     from backend.database.mongodb import get_central_db
@@ -99,6 +108,18 @@ MALAYALAM_MEDICINE_ALIASES: Dict[str, List[str]] = {
     "ibuprofen": [
         "ഐബുപ്രോഫെൻ", "ഐബുപ്രോഫെന്", "ബ്രൂഫെൻ",
         "ibuprofen", "brufen", "advil", "combiflam"
+    ],
+    "simvastatin": [
+        "സിംവാസ്റ്റാറ്റിൻ", "സിംവാസ്റ്റാറ്റിന്",
+        "simvastatin", "zocor", "simvotin"
+    ],
+    "clarithromycin": [
+        "ക്ലാരിത്രോമൈസിൻ", "ക്ലാരിത്രോമൈസിന്",
+        "clarithromycin", "claribid", "biaxin"
+    ],
+    "cimetidine": [
+        "സിമെറ്റിഡിൻ", "സിമെറ്റിഡിന്",
+        "cimetidine", "tagamet"
     ],
 }
 
@@ -190,6 +211,18 @@ ACTUAL_MEDICINE_NAMES: Dict[str, List[str]] = {
     "ibuprofen": [
         "ഐബുപ്രോഫെൻ", "ഐബുപ്രോഫെന്", "ബ്രൂഫെൻ",
         "ibuprofen", "brufen", "advil", "combiflam"
+    ],
+    "simvastatin": [
+        "സിംവാസ്റ്റാറ്റിൻ", "സിംവാസ്റ്റാറ്റിന്",
+        "simvastatin", "zocor", "simvotin"
+    ],
+    "clarithromycin": [
+        "ക്ലാരിത്രോമൈസിൻ", "ക്ലാരിത്രോമൈസിന്",
+        "clarithromycin", "claribid", "biaxin"
+    ],
+    "cimetidine": [
+        "സിമെറ്റിഡിൻ", "സിമെറ്റിഡിന്",
+        "cimetidine", "tagamet"
     ],
 }
 
@@ -684,11 +717,58 @@ def detect_medicine_intent(question: Optional[str]) -> str:
 
     # 1. Drug-Drug Interaction
     if any(k in q_lower for k in [
-        "ഒരുമിച്ച് കഴിക്കാമോ", "ഒരുമിച്ച് കഴിച്ചാൽ", "കൂടെ കഴിക്കാമോ",
+        "ഒരുമിച്ച് കഴിക്കാമോ", "ഒരുമിച്ച് കഴിച്ചാൽ", "കൂടെ കഴിക്കാമോ", "കൂടെ കഴിച്ചാൽ",
+        "ഒപ്പം കഴിക്കാമോ", "ഒപ്പം കഴിച്ചാൽ", "ചേർത്ത് കഴിക്കാമോ", "ചേർത്ത് കഴിച്ചാൽ",
+        "കൂടി കഴിക്കാമോ", "കൂടി കഴിച്ചാൽ",
         "മറ്റൊരു മരുന്ന്", "രണ്ട് മരുന്ന്", "രണ്ടും കൂടി കഴിക്കാമോ", "ഇടകലർത്തി", "ഇടപെടൽ",
+        "പുതിയ മരുന്ന് കഴിക്കാമോ", "പുതിയ ഗുളിക കഴിക്കാമോ",
         "drug interaction", "combine with other", "take together with other",
-        "interactions between", "together with my other"
+        "interactions between", "together with my other", "interact with",
+        "interaction with", "interactions with", "combine with my",
+        "take with my medicine", "take with my medicines",
+        "take with my medication", "take with my medications",
+        "take with my tablet", "take with my tablets",
+        "along with my medicine", "along with my medicines",
+        "along with my medications", "along with my tablets",
+        "safe with my medicine", "safe with my medicines",
+        "safe to take with",
     ]):
+        return "INTENT_INTERACTION"
+
+    # Pattern-based interaction checks for "Can I take X with Y?" / "Is X safe with Y?" / "X കൂടെ Y കഴിക്കാമോ?"
+    has_mal_intake_q = any(
+        w in q_lower
+        for w in ["കഴിക്കാമോ", "കഴിച്ചാൽ", "കുഴപ്പമുണ്ടോ", "പ്രശ്നമുണ്ടോ", "സുരക്ഷിതമാണോ", "ഉപയോഗിക്കാമോ", "എടുക്കാമോ"]
+    )
+    has_mal_co_admin = any(
+        w in q_lower
+        for w in [
+            "ഒരുമിച്ച്", "ഇടകലർത്തി", "ഇടപെടൽ", "ചേർത്ത്",
+            "മരുന്നുകളുടെ കൂടെ", "മരുന്നിന്റെ കൂടെ", "മരുന്നിനൊപ്പം", "മരുന്നുമായി",
+            "ഗുളികയുടെ കൂടെ", "ഗുളികയോടൊപ്പം",
+        ]
+    ) or (
+        any(w in q_lower for w in ["കൂടെ", "ഒപ്പം", "കൂടി"])
+        and not any(f in q_lower for f in ["ഭക്ഷണത്തോടൊപ്പം", "ഭക്ഷണത്തിന്റെ കൂടെ", "വെള്ളത്തോടൊപ്പം", "വെള്ളത്തിന്റെ കൂടെ"])
+        and (
+            any(w in q_lower for w in ["മരുന്ന്", "മരുന്നുകൾ", "മരുന്നുകളുടെ", "ഗുളിക", "ഗുളികകൾ"])
+            or any(alias in q_lower for aliases in ACTUAL_MEDICINE_NAMES.values() for alias in aliases)
+        )
+    )
+    if (
+        re.search(r"\b(?:can|could|may|should)\s+i\s+(?:take|start|use|add|combine)\b.*\b(?:with|along with|together)\b", q_lower)
+        or re.search(r"\b(?:is|are)\s+.+\s+safe\s+(?:with|to\s+take\s+with|along\s+with)\b", q_lower)
+        or re.search(r"\b(?:does|will|would|could|can)\s+.+\s+(?:interact|clash)\b", q_lower)
+        or re.search(r"\b(?:safe\s+to\s+take|take\s+(?:this|a)\s+new\s+(?:medicine|tablet|drug|pill))\b", q_lower)
+        or (has_mal_intake_q and has_mal_co_admin)
+        or (
+            any(w in q_lower for w in ["കുഴപ്പമുണ്ടോ", "പ്രശ്നമുണ്ടോ", "സുരക്ഷിതമാണോ"])
+            and (
+                any(w in q_lower for w in ["കൂടെ", "ഒപ്പം", "ഒരുമിച്ച്", "ചേർത്ത്", "കൂടി", "മരുന്ന്", "ഗുളിക"])
+                or any(alias in q_lower for aliases in ACTUAL_MEDICINE_NAMES.values() for alias in aliases)
+            )
+        )
+    ):
         return "INTENT_INTERACTION"
 
     # 2. Timing / Schedule
@@ -899,18 +979,22 @@ def build_malayalam_ocr_response(
     elif intent == "INTENT_INTERACTION":
         if interactions:
             top = interactions[0]
-            effect_mal = top.get("effect", "പ്രശ്നങ്ങൾ ഉണ്ടായേക്കാം")
-            other_name = top.get("drug_a") if top.get("drug_a", "").lower() != display_name.lower() else top.get("drug_b")
+            sev = top.get("severity")
+            sev_str = f" (തീവ്രത: {sev})" if sev else ""
+            effect_mal = top.get("description") or top.get("effect") or "പ്രശ്നങ്ങൾ ഉണ്ടായേക്കാം"
+            other_name = top.get("matched_current_medicine") or (
+                top.get("drug_a") if top.get("drug_a", "").lower() != display_name.lower() else top.get("drug_b")
+            )
             reply = (
                 f"ശ്രദ്ധിക്കണേ {salutation}! ഈ മരുന്നിന്റെ പേര് {display_name} എന്നാണോ? "
-                f"കഴിക്കുന്ന {other_name} മരുന്നുമായി ഇത് ഒരുമിച്ച് കഴിക്കുമ്പോൾ {effect_mal}. "
-                "അതുകൊണ്ട് ഡോക്ടറോട് ചോദിക്കാതെ ഇത് രണ്ടും ഒപ്പം കഴിക്കരുത് കേട്ടോ!"
+                f"നിങ്ങൾ കഴിക്കുന്ന {other_name} മരുന്നുമായി ഇത് ഒരുമിച്ച് കഴിക്കുമ്പോൾ ഇടപെടൽ ഉണ്ടാകാൻ സാധ്യതയുണ്ട്{sev_str}: {effect_mal}. "
+                "അതുകൊണ്ട് ഡോക്ടറോട് അല്ലെങ്കിൽ ഫാർമസിസ്റ്റിനോട് ചോദിക്കാതെ ഇത് തുടങ്ങരുത് കേട്ടോ!"
             )
         else:
             reply = (
                 f"ഈ മരുന്നിന്റെ പേര് {display_name} എന്നാണോ? ദയവായി സ്ഥിരീകരിക്കാമോ? "
-                "ഞങ്ങളുടെ ലിസ്റ്റ് പ്രകാരം നിങ്ങളുടെ മറ്റ് മരുന്നുകളുമായി ഇതിന് ഗുരുതരമായ പ്രശ്നങ്ങൾ കാണുന്നില്ല. "
-                "എങ്കിലും ഡോക്ടറോട് ഒരു വാക്ക് ചോദിച്ചിട്ട് ഒരുമിച്ച് കഴിക്കുന്നതാണ് ഏറ്റവും സുരക്ഷിതം!"
+                "ലഭ്യമായ ഡാറ്റാബേസിൽ നിങ്ങളുടെ മറ്റ് മരുന്നുകളുമായി അറിയപ്പെടുന്ന ഇടപെടലുകൾ ഒന്നും കണ്ടെത്തിയിട്ടില്ല. "
+                "എന്നാൽ ഇത് പൂർണ്ണമായും സുരക്ഷിതമാണെന്ന് ഉറപ്പിക്കാനാകാത്തതിനാൽ ഡോക്ടറോടോ ഫാർമസിസ്റ്റിനോടോ ചോദിച്ച ശേഷം മാത്രം കഴിക്കൂ."
             )
 
     else:

@@ -38,11 +38,15 @@ try:
         serialize_prescribed_record,
         normalize_med_token,
         build_malayalam_ocr_response,
-        check_interactions,
         translate_meal_relation_to_malayalam,
         format_schedule_timing_malayalam,
         detect_unprescribed_medicine_in_query,
         build_unprescribed_precautionary_statement,
+    )
+    from modules.ddi_service import (
+        DDICheckResult,
+        evaluate_interaction_query,
+        extract_medicine_from_interaction_query,
     )
     from emergency import emergency_router
     from medications.router import router as medications_router
@@ -65,11 +69,15 @@ except ImportError:
         serialize_prescribed_record,
         normalize_med_token,
         build_malayalam_ocr_response,
-        check_interactions,
         translate_meal_relation_to_malayalam,
         format_schedule_timing_malayalam,
         detect_unprescribed_medicine_in_query,
         build_unprescribed_precautionary_statement,
+    )
+    from backend.modules.ddi_service import (
+        DDICheckResult,
+        evaluate_interaction_query,
+        extract_medicine_from_interaction_query,
     )
     from backend.emergency import emergency_router
     from backend.medications.router import router as medications_router
@@ -283,6 +291,210 @@ ELDER PROFILE & PERSONALIZATION:
 """
     personalized_prompt = SYSTEM_PROMPT.strip() + "\n\n" + custom_section.strip()
     return personalized_prompt, ack_text, fallback_text
+
+
+def _build_ddi_clinical_context(ddi_result: DDICheckResult) -> str:
+    """Formats verified DDI check output into strict clinical instructions for Gemini."""
+    status_val = ddi_result.status
+    queried = ddi_result.queried_medicine or "unknown"
+    current_str = ", ".join(ddi_result.current_medicines) if ddi_result.current_medicines else "None recorded"
+
+    if status_val == "interaction_found":
+        details = []
+        for idx, item in enumerate(ddi_result.interactions, start=1):
+            other = item.get("matched_current_medicine") or item.get("interacting_drug") or "current medicine"
+            sev = item.get("severity") or ""
+            eff = item.get("effect") or ""
+            desc = item.get("description") or ""
+            rec = item.get("recommendation") or ""
+            parts = [f"{idx}. Interacts with: {other}"]
+            if sev:
+                parts.append(f"Severity: {sev}")
+            if eff:
+                parts.append(f"Effect: {eff}")
+            if desc:
+                parts.append(f"Description: {desc}")
+            if rec:
+                parts.append(f"Recommendation: {rec}")
+            details.append(" | ".join(parts))
+        interactions_block = "\n".join(details)
+        return (
+            "[Verified DDI Check Result]\n"
+            f"- Status: interaction_found\n"
+            f"- Queried medicine: {queried}\n"
+            f"- Elder current medicines checked: {current_str}\n"
+            f"- Verified interactions from database:\n{interactions_block}\n"
+            "- RESPONSE RULES (MANDATORY):\n"
+            "  1. Clearly explain that a possible drug interaction exists.\n"
+            "  2. Mention the interacting current medicine(s), and include ONLY the severity and explanation provided above.\n"
+            "  3. Advise the elder to consult their doctor or pharmacist before starting the new medicine.\n"
+            "  4. Do NOT invent any additional interaction records, severities, or medical conclusions.\n"
+            "  5. Reply in warm, clear conversational Malayalam (or English if the elder spoke English), 2 to 4 short TTS-friendly sentences with no markdown or bullet symbols."
+        )
+
+    if status_val == "no_interaction":
+        return (
+            "[Verified DDI Check Result]\n"
+            f"- Status: no_interaction\n"
+            f"- Queried medicine: {queried}\n"
+            f"- Elder current medicines checked: {current_str}\n"
+            "- RESPONSE RULES (MANDATORY):\n"
+            "  1. State clearly that no known interaction was identified in the available database between the queried medicine and their current medicines.\n"
+            "  2. Explicitly do NOT claim that the combination is completely safe.\n"
+            "  3. Advise consulting a doctor or pharmacist before starting it.\n"
+            "  4. Do NOT invent interaction records or medical conclusions.\n"
+            "  5. Reply in warm, clear conversational Malayalam (or English if the elder spoke English), 2 to 4 short TTS-friendly sentences with no markdown or bullet symbols."
+        )
+
+    if status_val == "no_current_meds":
+        return (
+            "[Verified DDI Check Result]\n"
+            f"- Status: no_current_meds\n"
+            f"- Queried medicine: {queried}\n"
+            "- Elder current medicines recorded: None\n"
+            "- RESPONSE RULES (MANDATORY):\n"
+            "  1. Explain clearly that no current medicines are recorded in their list, so an interaction check against current medicines could not be completed.\n"
+            "  2. Do NOT claim the medicine is safe.\n"
+            "  3. Advise asking their doctor, pharmacist, or caregiver before starting the medicine.\n"
+            "  4. Reply in warm, clear conversational Malayalam (or English if the elder spoke English), 2 to 4 short TTS-friendly sentences."
+        )
+
+    if status_val == "unknown_medicine":
+        sugg_note = (
+            f" Possible spelling match to confirm (do not assume): {', '.join(ddi_result.suggestions)}."
+            if ddi_result.suggestions
+            else ""
+        )
+        return (
+            "[Verified DDI Check Result]\n"
+            f"- Status: unknown_medicine\n"
+            f"- Queried medicine text: {queried}\n"
+            f"-{sugg_note}\n"
+            "- RESPONSE RULES (MANDATORY):\n"
+            "  1. Explain clearly that this medicine name could not be recognized in the available database, so the interaction check could not be completed.\n"
+            "  2. Ask the elder to clarify or confirm the exact medicine name (mentioning the possible spelling only as a question to confirm if provided above).\n"
+            "  3. Advise verifying with a doctor or pharmacist before taking it. Never claim it is safe.\n"
+            "  4. Reply in warm, clear conversational Malayalam (or English if the elder spoke English), 2 to 4 short TTS-friendly sentences."
+        )
+
+    if status_val in ("unclear_medicine", "ambiguous_medicine"):
+        cand_note = (
+            f" Candidates mentioned: {', '.join(ddi_result.ambiguous_candidates)}."
+            if ddi_result.ambiguous_candidates
+            else ""
+        )
+        return (
+            "[Verified DDI Check Result]\n"
+            f"- Status: {status_val}\n"
+            f"-{cand_note}\n"
+            "- RESPONSE RULES (MANDATORY):\n"
+            "  1. Politely ask the elder to clarify the exact medicine name they want checked.\n"
+            "  2. Do NOT guess a medicine or pretend an interaction check was completed.\n"
+            "  3. Reply in warm, clear conversational Malayalam (or English if the elder spoke English), 2 to 3 short TTS-friendly sentences."
+        )
+
+    # meds_unavailable or db_error
+    return (
+        "[Verified DDI Check Result]\n"
+        f"- Status: {status_val}\n"
+        f"- Queried medicine: {queried}\n"
+        "- RESPONSE RULES (MANDATORY):\n"
+        "  1. Explain clearly that the drug interaction check could not be completed right now.\n"
+        "  2. Do NOT claim the combination is safe or that no interactions exist.\n"
+        "  3. Advise consulting a doctor or pharmacist before starting the medicine.\n"
+        "  4. Reply in warm, clear conversational Malayalam (or English if the elder spoke English), 2 to 4 short TTS-friendly sentences."
+    )
+
+
+def _build_ddi_fallback_reply(
+    ddi_result: DDICheckResult,
+    salutation: str,
+    is_english: bool = False,
+) -> str:
+    """Deterministic grounded fallback response when Gemini API is unavailable."""
+    queried = ddi_result.queried_medicine or "ഈ മരുന്ന്"
+    status_val = ddi_result.status
+
+    if status_val == "interaction_found":
+        items = ddi_result.interactions
+        if is_english:
+            parts = []
+            for it in items:
+                other = it.get("matched_current_medicine") or it.get("interacting_drug") or "your current medicine"
+                sev = it.get("severity")
+                desc = it.get("description") or it.get("effect") or ""
+                sev_txt = f" ({sev} severity)" if sev else ""
+                desc_txt = f" {desc}" if desc else ""
+                parts.append(f"{queried} may interact with {other}{sev_txt}.{desc_txt}")
+            joined = " ".join(parts)
+            return f"Please be careful! {joined} Please consult your doctor or pharmacist before starting {queried}."
+
+        parts = []
+        for it in items:
+            other = it.get("matched_current_medicine") or it.get("interacting_drug") or "നിലവിലെ മരുന്ന്"
+            sev = it.get("severity")
+            desc = it.get("description") or it.get("effect") or ""
+            sev_txt = f" തീവ്രത: {sev}." if sev else ""
+            desc_txt = f" {desc}" if desc else ""
+            parts.append(f"{queried}, നിങ്ങൾ കഴിക്കുന്ന {other} എന്ന മരുന്നുമായി ഇടപെടാൻ സാധ്യതയുണ്ട്.{sev_txt}{desc_txt}")
+        joined = " ".join(parts)
+        return (
+            f"ശ്രദ്ധിക്കണേ {salutation}! {joined} "
+            f"അതുകൊണ്ട് ഡോക്ടറോട് അല്ലെങ്കിൽ ഫാർമസിസ്റ്റിനോട് ചോദിക്കാതെ {queried} കഴിച്ചു തുടങ്ങരുത് കേട്ടോ."
+        )
+
+    if status_val == "no_interaction":
+        if is_english:
+            return (
+                f"No known interaction was identified in our available database between {queried} and your recorded medicines. "
+                "However, this does not mean the combination is completely safe, so please verify with your doctor or pharmacist before taking it."
+            )
+        return (
+            f"{salutation}, ലഭ്യമായ ഡാറ്റാബേസിൽ {queried} നിങ്ങളുടെ നിലവിലെ മരുന്നുകളുമായി അറിയപ്പെടുന്ന ഇടപെടലുകൾ ഒന്നും കണ്ടെത്തിയിട്ടില്ല. "
+            "എന്നാൽ ഇത് പൂർണ്ണമായും സുരക്ഷിതമാണെന്ന് ഉറപ്പിക്കാനാവില്ല, അതിനാൽ ഡോക്ടറോടോ ഫാർമസിസ്റ്റിനോടോ ചോദിച്ച ശേഷം മാത്രം കഴിക്കണേ."
+        )
+
+    if status_val == "no_current_meds":
+        if is_english:
+            return (
+                f"I could not complete an interaction check for {queried} because no current medicines are recorded in your list. "
+                "Please consult your doctor, pharmacist, or caregiver before starting it."
+            )
+        return (
+            f"{salutation}, നിങ്ങളുടെ പേരിൽ നിലവിൽ മരുന്നുകളൊന്നും രേഖപ്പെടുത്തിയിട്ടില്ലാത്തതിനാൽ {queried} മരുന്നുമായുള്ള ഇടപെടൽ പരിശോധന പൂർത്തിയാക്കാൻ കഴിഞ്ഞില്ല. "
+            "ദയവായി ഡോക്ടറോടോ ഫാർമസിസ്റ്റിനോടോ കെയർഗിവറോടോ ചോദിച്ച ശേഷം മാത്രം പുതിയ മരുന്ന് തുടങ്ങണേ."
+        )
+
+    if status_val == "unknown_medicine":
+        if is_english:
+            sugg = f" Did you mean {', '.join(ddi_result.suggestions)}?" if ddi_result.suggestions else ""
+            return (
+                f"I could not recognize '{queried}' in our medicine database, so I could not complete the interaction check.{sugg} "
+                "Please clarify the exact medicine name or verify with your doctor or pharmacist before taking it."
+            )
+        sugg = f" നിങ്ങൾ ഉദ്ദേശിച്ചത് {', '.join(ddi_result.suggestions)} ആണോ?" if ddi_result.suggestions else ""
+        return (
+            f"{salutation}, '{queried}' എന്ന മരുന്നിന്റെ പേര് ഡാറ്റാബേസിൽ തിരിച്ചറിയാൻ കഴിഞ്ഞില്ല, അതിനാൽ പരിശോധന പൂർത്തിയാക്കാനായില്ല.{sugg} "
+            "കൃത്യമായ പേര് പറയാമോ, അല്ലെങ്കിൽ ഡോക്ടറോടോ ഫാർമസിസ്റ്റിനോടോ ചോദിച്ച് ഉറപ്പുവരുത്തണേ."
+        )
+
+    if status_val in ("unclear_medicine", "ambiguous_medicine"):
+        if is_english:
+            cands = f" ({', '.join(ddi_result.ambiguous_candidates)})" if ddi_result.ambiguous_candidates else ""
+            return f"Could you please clarify the exact name of the medicine{cands} you would like me to check for interactions?"
+        cands = f" ({', '.join(ddi_result.ambiguous_candidates)})" if ddi_result.ambiguous_candidates else ""
+        return f"{salutation}, ഏത് മരുന്നിന്റെ ഇടപെടലാണ് പരിശോധിക്കേണ്ടത് എന്ന് വ്യക്തമായി പേര് പറയാമോ{cands}?"
+
+    # meds_unavailable or db_error
+    if is_english:
+        return (
+            "I could not complete the drug interaction check right now because the medication records or interaction database could not be accessed. "
+            "Please verify with your doctor or pharmacist before taking any new medicine."
+        )
+    return (
+        f"ക്ഷമിക്കണം {salutation}, മരുന്നുകളുടെ വിവരങ്ങളോ ഇടപെടൽ ഡാറ്റാബേസോ ലഭ്യമാകാത്തതിനാൽ പരിശോധന ഇപ്പോൾ പൂർത്തിയാക്കാൻ കഴിഞ്ഞില്ല. "
+        "ദയവായി ഡോക്ടറോടോ ഫാർമസിസ്റ്റിനോടോ ചോദിച്ച ശേഷം മാത്രം പുതിയ മരുന്ന് കഴിക്കണേ."
+    )
 
 
 def _generate_conversational_fallback(
@@ -710,27 +922,56 @@ async def chat(request: ChatRequest, background_tasks: BackgroundTasks):
         active_ocr = active_ocr_contexts.get(ocr_ctx_key)
 
         # Retrieve elder's prescribed medicines from central database
-        db = get_central_db()
-        prescribed_meds = db.get_medicines(elder_id)
-        prescribed_records = [serialize_prescribed_record(m) for m in prescribed_meds]
+        meds_available = True
+        prescribed_meds = []
+        prescribed_records = []
+        db = None
+        try:
+            db = get_central_db()
+            prescribed_meds = db.get_medicines(elder_id)
+            prescribed_records = [serialize_prescribed_record(m) for m in prescribed_meds]
+        except Exception as db_err:
+            meds_available = False
+            print(f"Error retrieving elder medications: {db_err}")
 
         # Determine culturally respectful salutation based on elder profile
         salutation = "അപ്പൂപ്പാ"
         try:
-            elder_obj = db.get_elder_by_id(elder_id)
-            if elder_obj:
-                g = (elder_obj.gender or "").lower()
-                if g == "female":
-                    salutation = "അമ്മൂമ്മേ"
-                elif g == "male":
-                    salutation = "അപ്പൂപ്പാ"
-                else:
-                    salutation = "പ്രിയപ്പെട്ടവരേ"
+            if db is not None:
+                elder_obj = db.get_elder_by_id(elder_id)
+                if elder_obj:
+                    g = (elder_obj.gender or "").lower()
+                    if g == "female":
+                        salutation = "അമ്മൂമ്മേ"
+                    elif g == "male":
+                        salutation = "അപ്പൂപ്പാ"
+                    else:
+                        salutation = "പ്രിയപ്പെട്ടവരേ"
         except Exception:
             pass
 
-        # Check if user is asking about an unprescribed medicine
-        unprescribed_med = detect_unprescribed_medicine_in_query(
+        # Deterministic Drug-Drug Interaction check when intent requires interaction checking
+        ddi_result: Optional[DDICheckResult] = None
+        if med_intent == "INTENT_INTERACTION":
+            existing_med_names = [
+                p.get("name", "") for p in prescribed_records if p.get("name")
+            ]
+            active_ocr_med = active_ocr.get("matched_medicine") if active_ocr else None
+            queried_med, ddi_ambiguous, ddi_ambig_candidates = extract_medicine_from_interaction_query(
+                query_text=user_msg,
+                existing_medicines=existing_med_names,
+                active_ocr_medicine=active_ocr_med,
+            )
+            ddi_result = evaluate_interaction_query(
+                queried_medicine=queried_med,
+                existing_medicines=existing_med_names if meds_available else None,
+                meds_available=meds_available,
+                is_ambiguous=ddi_ambiguous,
+                ambiguous_candidates=ddi_ambig_candidates,
+            )
+
+        # Check if user is asking about an unprescribed medicine (for non-DDI queries)
+        unprescribed_med = None if ddi_result is not None else detect_unprescribed_medicine_in_query(
             query_text=user_msg,
             prescribed_records=prescribed_records,
             active_ocr=active_ocr,
@@ -836,7 +1077,7 @@ async def chat(request: ChatRequest, background_tasks: BackgroundTasks):
                     )
                 direct_med_reply = f"ശരി {salutation}, ഞാൻ അൽപം കഴിഞ്ഞ് വീണ്ടും ഓർമ്മിപ്പിക്കാം. മറക്കരുതേ!"
 
-        elif is_explicit_med_intent or has_med_keywords or med_intent == "INTENT_LIST" or unprescribed_med:
+        elif ddi_result is None and (is_explicit_med_intent or has_med_keywords or med_intent == "INTENT_LIST" or unprescribed_med):
             if is_ambiguous and candidates:
                 cand_names = ", ".join([f"{c.get('name', 'മരുന്ന്')} ({c.get('dosage', '')})" for c in candidates if c.get('name')])
                 direct_med_reply = (
@@ -867,21 +1108,6 @@ async def chat(request: ChatRequest, background_tasks: BackgroundTasks):
                     )
             elif target_record and med_intent == "INTENT_TIMING":
                 direct_med_reply = format_schedule_timing_malayalam(target_record, target_name)
-            elif target_record and med_intent == "INTENT_INTERACTION":
-                other_meds = [p.get("name", "") for p in prescribed_records if p.get("name") and p.get("name") != target_name]
-                inter = check_interactions(target_name, other_meds) if other_meds else []
-                if inter:
-                    top = inter[0]
-                    other_n = top.get("drug_a") if top.get("drug_a", "").lower() != target_name.lower() else top.get("drug_b")
-                    direct_med_reply = (
-                        f"ശ്രദ്ധിക്കണേ {salutation}! {target_name} മരുന്ന്, {other_n} മരുന്നുമായി ഒരുമിച്ച് കഴിക്കുമ്പോൾ {top.get('effect', 'പ്രശ്നങ്ങൾ ഉണ്ടായേക്കാം')}. "
-                        "അതുകൊണ്ട് ഡോക്ടറോട് ചോദിക്കാതെ ഇത് രണ്ടും ഒപ്പം കഴിക്കരുത് കേട്ടോ!"
-                    )
-                else:
-                    direct_med_reply = (
-                        f"{salutation}, ഞങ്ങളുടെ ലിസ്റ്റ് പ്രകാരം നിങ്ങളുടെ മറ്റ് മരുന്നുകളുമായി ഇതിന് ഗുരുതരമായ പ്രശ്നങ്ങൾ കാണുന്നില്ല. "
-                        "എങ്കിലും ഡോക്ടറോട് ഒരു വാക്ക് ചോദിച്ചിട്ട് ഒരുമിച്ച് കഴിക്കുന്നതാണ് ഏറ്റവും സുരക്ഷിതം!"
-                    )
             elif med_intent == "INTENT_LIST" and prescribed_records:
                 med_list_str = ", ".join([f"{p.get('name', 'മരുന്ന്')} ({p.get('dosage', '')})" for p in prescribed_records])
                 direct_med_reply = (
@@ -908,8 +1134,18 @@ async def chat(request: ChatRequest, background_tasks: BackgroundTasks):
             # Build multi-turn conversational contents
             contents = []
 
-            # Clinical context note if a medicine was identified or prescribed
-            if target_record:
+            # Clinical context note: verified DDI check or identified/prescribed medicine
+            if ddi_result is not None:
+                ddi_context_note = _build_ddi_clinical_context(ddi_result)
+                contents.append(types.Content(
+                    role="user",
+                    parts=[types.Part.from_text(text=ddi_context_note)]
+                ))
+                contents.append(types.Content(
+                    role="model",
+                    parts=[types.Part.from_text(text=ack_text)]
+                ))
+            elif target_record:
                 dose_info = f"Prescribed: {target_record.get('dosage')}, schedule: {target_record.get('schedules')}, instructions: {target_record.get('instructions')}"
                 context_note = (
                     f"[Clinical Context: The elder's caregiver has prescribed medicine: '{target_name}'. "
@@ -953,9 +1189,10 @@ async def chat(request: ChatRequest, background_tasks: BackgroundTasks):
             ))
 
             # Disable thinking tokens to prevent thought leakage and ensure full output token budget
+            gen_temp = 0.2 if ddi_result is not None else 0.7
             config_kwargs = {
                 "system_instruction": personalized_prompt,
-                "temperature": 0.7,
+                "temperature": gen_temp,
                 "max_output_tokens": 1024,
             }
             try:
@@ -977,7 +1214,7 @@ async def chat(request: ChatRequest, background_tasks: BackgroundTasks):
                         except Exception:
                             fallback_cfg = types.GenerateContentConfig(
                                 system_instruction=personalized_prompt,
-                                temperature=0.7,
+                                temperature=gen_temp,
                                 max_output_tokens=1024,
                             )
                             return client.models.generate_content(
@@ -997,7 +1234,14 @@ async def chat(request: ChatRequest, background_tasks: BackgroundTasks):
                     continue
 
             if not reply_text:
-                if unprescribed_med:
+                if ddi_result is not None:
+                    is_eng = sum(1 for c in user_msg if 'a' <= c.lower() <= 'z') > len(user_msg) * 0.4
+                    reply_text = _build_ddi_fallback_reply(
+                        ddi_result=ddi_result,
+                        salutation=salutation,
+                        is_english=is_eng,
+                    )
+                elif unprescribed_med:
                     is_eng = sum(1 for c in user_msg if 'a' <= c.lower() <= 'z') > len(user_msg) * 0.4
                     reply_text = build_unprescribed_precautionary_statement(
                         med_name=unprescribed_med,
