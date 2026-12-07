@@ -2481,6 +2481,24 @@ class CentralDatabase:
                 res.append(ElderProfile(**d))
             return res
 
+    def list_linked_active_elders(self) -> List[ElderProfile]:
+        """Lists active elders that have at least one linked caregiver."""
+        with sqlite3.connect(str(self.sqlite_path), timeout=15.0) as conn:
+            conn.row_factory = sqlite3.Row
+            rows = conn.execute("""
+                SELECT DISTINCT e.*
+                FROM elders e
+                INNER JOIN caregiver_elder_links l ON e.elder_id = l.elder_id
+                WHERE e.is_active = 1
+            """).fetchall()
+            res: List[ElderProfile] = []
+            for r in rows:
+                d = dict(r)
+                d.pop("hashed_password", None)
+                d["is_active"] = bool(d["is_active"])
+                res.append(ElderProfile(**d))
+            return res
+
     def get_user_initiated_sessions_since(
         self,
         elder_id: str,

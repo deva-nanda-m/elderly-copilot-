@@ -673,16 +673,23 @@ async def run_weekly_sentiment_report_cycle(
     reports_dir: Optional[Path] = None,
 ) -> List[Dict[str, Any]]:
     """
-    Concurrency-safe weekly report check across all active elders.
+    Concurrency-safe weekly report check across eligible elders:
+    - active elder linked to at least one caregiver (excludes unlinked/test accounts)
+    - at least 1 sentiment record during the completed reporting week
     Generates only missing completed-week reports (idempotent across restarts).
     """
     async with _weekly_report_lock:
         week_start, week_end = get_completed_week_bounds(now_dt)
         central_db = db_provider()
-        elders = central_db.list_active_elders()
+        if hasattr(central_db, "list_linked_active_elders"):
+            elders = central_db.list_linked_active_elders()
+        else:
+            elders = central_db.list_active_elders()
         created_reports: List[Dict[str, Any]] = []
 
         for elder in elders:
+            if elder.elder_id.startswith("test_"):
+                continue
             try:
                 existing = get_weekly_report_by_period(
                     elder.elder_id,
@@ -691,6 +698,13 @@ async def run_weekly_sentiment_report_cycle(
                     db_path=sentiment_db_path,
                 )
                 if existing and Path(existing["file_path"]).exists():
+                    continue
+                week_records = _filter_records_by_week(
+                    get_records_for_elder_all(elder.elder_id, db_path=sentiment_db_path),
+                    week_start,
+                    week_end,
+                )
+                if not week_records:
                     continue
                 meta, already_existed = await asyncio.to_thread(
                     generate_weekly_sentiment_report,

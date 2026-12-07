@@ -242,6 +242,30 @@ class TestWeeklySentimentReports(unittest.TestCase):
         self.assertTrue(pdf_bytes.startswith(b"%PDF-"))
 
     def test_03_pdf_generation_and_duplicate_prevention_on_scheduler_restart(self):
+        # Add an unlinked elder with sentiment data AND a linked elder with 0 weekly messages:
+        # neither should receive an automatic background report.
+        unlinked_id = f"elder_wsr_unlinked_{secrets.token_hex(3)}"
+        self.central_db.save_elder(ElderInDB(
+            elder_id=unlinked_id,
+            login_identifier="wsr_unlinked",
+            name="Unlinked Elder",
+            hashed_password=hash_password("Pass123!"),
+            caregiver_linking_code="CARE-WSRU",
+        ))
+        save_sentiment_record(
+            elder_id=unlinked_id,
+            session_id="sess_u1",
+            text="Hello",
+            language="english",
+            sentiment="neutral",
+            emotion="calm",
+            confidence=0.8,
+            explanation="Test",
+            timestamp="2026-12-01T10:00:00+05:30",
+            idempotency_key="u_1",
+            db_path=self.sent_db_path,
+        )
+
         # Simulate Monday 2026-12-07 09:00 IST -> completed week is 2026-11-30 .. 2026-12-06
         sim_monday = datetime(2026, 12, 7, 9, 0, tzinfo=REPORT_TZ)
         created_1 = asyncio.run(
@@ -252,9 +276,10 @@ class TestWeeklySentimentReports(unittest.TestCase):
                 reports_dir=self.reports_dir,
             )
         )
-        # elder_1 report generated (elder_2 already generated in test_02)
+        # Only elder_1 (linked + has weekly sentiment records) gets auto-generated
         self.assertEqual(len(created_1), 1)
         self.assertEqual(created_1[0]["elder_id"], self.elder_1)
+        self.assertEqual(list_weekly_reports_for_elder(unlinked_id, db_path=self.sent_db_path), [])
 
         # Simulate backend restart running scheduler cycle again -> must NOT create duplicates
         created_2 = asyncio.run(
