@@ -234,6 +234,12 @@ class LocalStorageService {
             reminder_message TEXT NOT NULL,
             delivery_status TEXT NOT NULL DEFAULT 'pending',
             adherence_status TEXT NOT NULL DEFAULT 'not_acknowledged',
+            scheduled_time TEXT,
+            snooze_count INTEGER NOT NULL DEFAULT 0,
+            snooze_minutes INTEGER,
+            snooze_until TEXT,
+            parent_reminder_id TEXT,
+            medicines_json TEXT,
             created_at TEXT NOT NULL,
             updated_at TEXT NOT NULL,
             sync_status TEXT NOT NULL DEFAULT 'pending'
@@ -369,11 +375,31 @@ class LocalStorageService {
           reminder_message TEXT NOT NULL,
           delivery_status TEXT NOT NULL DEFAULT 'pending',
           adherence_status TEXT NOT NULL DEFAULT 'not_acknowledged',
+          scheduled_time TEXT,
+          snooze_count INTEGER NOT NULL DEFAULT 0,
+          snooze_minutes INTEGER,
+          snooze_until TEXT,
+          parent_reminder_id TEXT,
+          medicines_json TEXT,
           created_at TEXT NOT NULL,
           updated_at TEXT NOT NULL,
           sync_status TEXT NOT NULL DEFAULT 'pending'
         );
       ''');
+      for (final colDef in [
+        'scheduled_time TEXT',
+        'snooze_count INTEGER NOT NULL DEFAULT 0',
+        'snooze_minutes INTEGER',
+        'snooze_until TEXT',
+        'parent_reminder_id TEXT',
+        'medicines_json TEXT',
+      ]) {
+        try {
+          await _database!.execute(
+            'ALTER TABLE medication_reminder_history ADD COLUMN $colDef;',
+          );
+        } catch (_) {}
+      }
 
       await _database!.execute('''
         CREATE INDEX IF NOT EXISTS idx_rem_hist_user_time 
@@ -1468,6 +1494,23 @@ class LocalStorageService {
             where: 'reminder_id = ?',
             whereArgs: [entityId],
           );
+          if (idStr.startsWith('op_rem_')) {
+            final remId = idStr.substring('op_rem_'.length);
+            await db.update(
+              'medication_reminder_history',
+              {'sync_status': 'synced'},
+              where: 'reminder_id = ?',
+              whereArgs: [remId],
+            );
+          } else if (idStr.startsWith('op_ack_')) {
+            final remId = idStr.substring('op_ack_'.length);
+            await db.update(
+              'medication_reminder_history',
+              {'sync_status': 'synced'},
+              where: 'reminder_id = ?',
+              whereArgs: [remId],
+            );
+          }
           if (idStr.startsWith('op_start_${elderId}_')) {
             final sessId = idStr.substring('op_start_${elderId}_'.length);
             await db.update(
@@ -1951,6 +1994,12 @@ class LocalStorageService {
     required String reminderMessage,
     String deliveryStatus = 'pending',
     String adherenceStatus = 'not_acknowledged',
+    String? scheduledTime,
+    int snoozeCount = 0,
+    int? snoozeMinutes,
+    String? snoozeUntil,
+    String? parentReminderId,
+    String? medicinesJson,
     DateTime? createdAt,
     DateTime? updatedAt,
     String syncStatus = 'pending',
@@ -1976,6 +2025,12 @@ class LocalStorageService {
             'reminder_message': reminderMessage,
             'delivery_status': deliveryStatus,
             'adherence_status': adherenceStatus,
+            'scheduled_time': scheduledTime,
+            'snooze_count': snoozeCount,
+            'snooze_minutes': snoozeMinutes,
+            'snooze_until': snoozeUntil,
+            'parent_reminder_id': parentReminderId,
+            'medicines_json': medicinesJson,
             'created_at': createdStr,
             'updated_at': updatedStr,
             'sync_status': syncStatus,
@@ -2004,6 +2059,12 @@ class LocalStorageService {
                 'reminder_message': reminderMessage,
                 'delivery_status': deliveryStatus,
                 'adherence_status': adherenceStatus,
+                'scheduled_time': scheduledTime,
+                'snooze_count': snoozeCount,
+                'snooze_minutes': snoozeMinutes,
+                'snooze_until': snoozeUntil,
+                'parent_reminder_id': parentReminderId,
+                'medicines_json': medicinesJson,
                 'created_at': createdStr,
                 'updated_at': updatedStr,
               }),
@@ -2042,6 +2103,12 @@ class LocalStorageService {
         'reminder_message': reminderMessage,
         'delivery_status': deliveryStatus,
         'adherence_status': adherenceStatus,
+        'scheduled_time': scheduledTime,
+        'snooze_count': snoozeCount,
+        'snooze_minutes': snoozeMinutes,
+        'snooze_until': snoozeUntil,
+        'parent_reminder_id': parentReminderId,
+        'medicines_json': medicinesJson,
         'created_at': createdStr,
         'updated_at': updatedStr,
         'sync_status': syncStatus,
@@ -2082,14 +2149,107 @@ class LocalStorageService {
     }
   }
 
-  /// Records the user's adherence acknowledgement for a reminder
+  /// Retrieves a single reminder history item by reminder_id
+  static Future<Map<String, dynamic>?> getReminderHistoryItem(
+    String reminderId,
+  ) async {
+    if (!kIsWeb) {
+      try {
+        final db = await getDatabase();
+        final rows = await db.query(
+          'medication_reminder_history',
+          where: 'reminder_id = ?',
+          whereArgs: [reminderId],
+          limit: 1,
+        );
+        if (rows.isNotEmpty) {
+          return Map<String, dynamic>.from(rows.first);
+        }
+      } catch (e) {
+        debugPrint('SQLite getReminderHistoryItem error: $e');
+      }
+    }
+    return null;
+  }
+
+  /// Retrieves pending snoozed reminders that have not yet been delivered/acknowledged
+  /// so they survive app restarts.
+  static Future<List<Map<String, dynamic>>> getActiveSnoozedReminders(
+    String userId,
+  ) async {
+    if (!kIsWeb) {
+      try {
+        final db = await getDatabase();
+        final rows = await db.query(
+          'medication_reminder_history',
+          where:
+              "user_id = ? AND delivery_status = 'pending' AND adherence_status = 'not_acknowledged' AND snooze_until IS NOT NULL",
+          whereArgs: [userId],
+          orderBy: 'snooze_until ASC',
+        );
+        return rows.map((r) => Map<String, dynamic>.from(r)).toList();
+      } catch (e) {
+        debugPrint('SQLite getActiveSnoozedReminders error: $e');
+      }
+    }
+
+    try {
+      final prefs = await SharedPreferences.getInstance();
+      final raw = prefs.getString('offline_rem_hist_$userId');
+      if (raw == null || raw.isEmpty) return [];
+      final List<dynamic> list = jsonDecode(raw);
+      return list
+          .map((e) => Map<String, dynamic>.from(e))
+          .where((r) =>
+              r['delivery_status'] == 'pending' &&
+              r['adherence_status'] == 'not_acknowledged' &&
+              r['snooze_until'] != null)
+          .toList();
+    } catch (_) {
+      return [];
+    }
+  }
+
+  /// Marks any pending snoozed child reminders for a parent reminder as superseded/cancelled
+  static Future<void> cancelPendingSnoozesForParent(String parentReminderId) async {
+    final nowIso = DateTime.now().toUtc().toIso8601String();
+    if (!kIsWeb) {
+      try {
+        final db = await getDatabase();
+        await db.update(
+          'medication_reminder_history',
+          {
+            'delivery_status': 'cancelled',
+            'updated_at': nowIso,
+          },
+          where:
+              "(parent_reminder_id = ? OR reminder_id LIKE ?) AND delivery_status = 'pending' AND adherence_status = 'not_acknowledged'",
+          whereArgs: [parentReminderId, '${parentReminderId}_snooze_%'],
+        );
+      } catch (e) {
+        debugPrint('SQLite cancelPendingSnoozesForParent error: $e');
+      }
+    }
+  }
+
+  /// Records the user's adherence acknowledgement for a reminder (idempotently)
   static Future<void> acknowledgeReminderHistoryItem(
     String reminderId,
     String adherenceStatus, {
     DateTime? acknowledgedAt,
     String? notes,
+    int? snoozeMinutes,
+    String? snoozeUntil,
   }) async {
     final nowIso = (acknowledgedAt ?? DateTime.now()).toUtc().toIso8601String();
+    final normStatus = adherenceStatus == 'taken'
+        ? 'taken'
+        : ((adherenceStatus == 'postponed' ||
+                adherenceStatus == 'snoozed' ||
+                adherenceStatus == 'remind_later')
+            ? 'postponed'
+            : 'not_taken');
+
     if (!kIsWeb) {
       try {
         final db = await getDatabase();
@@ -2099,18 +2259,29 @@ class LocalStorageService {
           whereArgs: [reminderId],
         );
         String elderId = 'elder_default';
+        Map<String, dynamic>? existingRow;
         if (rows.isNotEmpty) {
-          elderId = rows.first['user_id']?.toString() ?? 'elder_default';
+          existingRow = Map<String, dynamic>.from(rows.first);
+          elderId = existingRow['user_id']?.toString() ?? 'elder_default';
+          final existingAdh = existingRow['adherence_status']?.toString();
+          if ((existingAdh == 'taken' || existingAdh == 'not_taken') &&
+              existingAdh == normStatus) {
+            return;
+          }
         }
+
+        final updateValues = <String, Object?>{
+          'adherence_status': normStatus,
+          'acknowledged_at': nowIso,
+          'updated_at': nowIso,
+          'sync_status': 'pending',
+        };
+        if (snoozeMinutes != null) updateValues['snooze_minutes'] = snoozeMinutes;
+        if (snoozeUntil != null) updateValues['snooze_until'] = snoozeUntil;
 
         await db.update(
           'medication_reminder_history',
-          {
-            'adherence_status': adherenceStatus,
-            'acknowledged_at': nowIso,
-            'updated_at': nowIso,
-            'sync_status': 'pending',
-          },
+          updateValues,
           where: 'reminder_id = ?',
           whereArgs: [reminderId],
         );
@@ -2125,9 +2296,21 @@ class LocalStorageService {
             'entity_id': reminderId,
             'data_json': jsonEncode({
               'reminder_id': reminderId,
-              'adherence_status': adherenceStatus,
+              'adherence_status': normStatus,
               'acknowledged_at': nowIso,
               'notes': notes,
+              'snooze_minutes': snoozeMinutes,
+              'snooze_until': snoozeUntil,
+              if (existingRow != null) ...{
+                'medication_id': existingRow['medication_id'],
+                'medicine_name': existingRow['medicine_name'],
+                'dosage': existingRow['dosage'],
+                'scheduled_datetime': existingRow['scheduled_datetime'],
+                'scheduled_time': existingRow['scheduled_time'],
+                'reminder_message': existingRow['reminder_message'],
+                'snooze_count': existingRow['snooze_count'],
+                'parent_reminder_id': existingRow['parent_reminder_id'],
+              },
             }),
             'client_timestamp': nowIso,
             'retry_count': 0,

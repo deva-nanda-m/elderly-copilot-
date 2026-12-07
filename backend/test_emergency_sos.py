@@ -272,6 +272,137 @@ class TestEmergencySos(unittest.TestCase):
         self.assertEqual(res_cancel.status_code, 200)
         self.assertEqual(res_cancel.json()["alert"]["status"], "cancelled")
 
+    def test_07_unauthenticated_sos_rejected(self):
+        """POST /api/emergency/sos must reject unauthenticated requests to prevent elder_id spoofing."""
+        res = self.client.post(
+            "/api/emergency/sos",
+            json={"elder_id": self.elder_id, "notes": "Spoofed SOS"},
+        )
+        self.assertEqual(res.status_code, 401)
+
+    def test_08_esp32_device_registration_auth_and_caregiver_visibility(self):
+        """Caregiver registers an ESP32 device, device triggers SOS, and alert appears on caregiver dashboard."""
+        hw_elder_id = f"test_elder_esp32_{secrets.token_hex(4)}"
+        hw_elder = ElderInDB(
+            elder_id=hw_elder_id,
+            login_identifier=f"hw_elder_{secrets.token_hex(3)}",
+            name="Gopalan Nair",
+            hashed_password=hash_password("Pass123!"),
+            caregiver_linking_code=f"CARE-{secrets.token_hex(2).upper()}",
+            caregiver_name="Nurse Devika",
+            emergency_contact="+91 9847999888",
+            gender="male",
+            age=82,
+        )
+        self.db.save_elder(hw_elder)
+        self.db.link_caregiver_to_elder(self.caregiver_id, hw_elder_id)
+
+        # Unlinked caregiver cannot register a device for this elder
+        res_unauth = self.client.post(
+            "/api/emergency/devices/register",
+            headers={"Authorization": f"Bearer {self.unlinked_cg_token}"},
+            json={"elder_id": hw_elder_id, "device_name": "Rogue Button"},
+        )
+        self.assertEqual(res_unauth.status_code, 403)
+
+        # Linked caregiver registers the ESP32 device
+        res_reg = self.client.post(
+            "/api/emergency/devices/register",
+            headers={"Authorization": f"Bearer {self.caregiver_token}"},
+            json={"elder_id": hw_elder_id, "device_name": "Bedside ESP32 Button"},
+        )
+        self.assertEqual(res_reg.status_code, 201, res_reg.text)
+        reg_data = res_reg.json()
+        self.assertTrue(reg_data["ok"])
+        device_id = reg_data["device"]["device_id"]
+        device_token = reg_data["device_token"]
+        self.assertTrue(device_token.startswith("ec_dev_"))
+
+        # Device cannot spoof a different elder_id
+        res_spoof = self.client.post(
+            "/api/emergency/sos",
+            headers={"Authorization": f"Bearer {device_token}"},
+            json={
+                "elder_id": self.elder_id,
+                "location": None,
+                "notes": "Physical SOS button pressed (ESP32)",
+                "client_timestamp": datetime.now(timezone.utc).isoformat(),
+            },
+        )
+        self.assertEqual(res_spoof.status_code, 403)
+
+        # Device triggers SOS for its assigned elder
+        now_iso = datetime.now(timezone.utc).isoformat()
+        res_sos = self.client.post(
+            "/api/emergency/sos",
+            headers={"Authorization": f"Bearer {device_token}"},
+            json={
+                "elder_id": hw_elder_id,
+                "location": None,
+                "notes": "Physical SOS button pressed (ESP32)",
+                "client_timestamp": now_iso,
+            },
+        )
+        self.assertEqual(res_sos.status_code, 201, res_sos.text)
+        sos_data = res_sos.json()
+        self.assertTrue(sos_data["ok"])
+        self.assertFalse(sos_data["is_duplicate"])
+        self.assertEqual(sos_data["alert"]["elder_id"], hw_elder_id)
+        self.assertEqual(sos_data["alert"]["status"], "active")
+
+        # Retry within 60s returns existing active alert without creating duplicate
+        res_retry = self.client.post(
+            "/api/emergency/sos",
+            headers={"Authorization": f"Bearer {device_token}"},
+            json={
+                "elder_id": hw_elder_id,
+                "location": None,
+                "notes": "Physical SOS button pressed (ESP32)",
+                "client_timestamp": now_iso,
+            },
+        )
+        self.assertEqual(res_retry.status_code, 201)
+        self.assertTrue(res_retry.json()["is_duplicate"])
+
+        # Linked caregiver sees the physical SOS alert in caregiver dashboard endpoint
+        res_cg = self.client.get(
+            "/api/caregiver/emergency-alerts?status=active",
+            headers={"Authorization": f"Bearer {self.caregiver_token}"},
+        )
+        self.assertEqual(res_cg.status_code, 200)
+        matching = [a for a in res_cg.json()["alerts"] if a["elder_id"] == hw_elder_id]
+        self.assertEqual(len(matching), 1)
+        self.assertEqual(matching[0]["notes"], "Physical SOS button pressed (ESP32)")
+
+        # Listing devices does not expose token_hash or device_token
+        res_list = self.client.get(
+            f"/api/emergency/devices?elder_id={hw_elder_id}",
+            headers={"Authorization": f"Bearer {self.caregiver_token}"},
+        )
+        self.assertEqual(res_list.status_code, 200)
+        self.assertEqual(res_list.json()["count"], 1)
+        self.assertNotIn("token_hash", res_list.json()["devices"][0])
+
+        # Revoking device blocks subsequent SOS calls
+        res_rev = self.client.delete(
+            f"/api/emergency/devices/{device_id}",
+            headers={"Authorization": f"Bearer {self.caregiver_token}"},
+        )
+        self.assertEqual(res_rev.status_code, 200)
+        self.assertFalse(res_rev.json()["device"]["is_active"])
+
+        res_after_rev = self.client.post(
+            "/api/emergency/sos",
+            headers={"Authorization": f"Bearer {device_token}"},
+            json={
+                "elder_id": hw_elder_id,
+                "location": None,
+                "notes": "Physical SOS button pressed (ESP32)",
+                "client_timestamp": None,
+            },
+        )
+        self.assertEqual(res_after_rev.status_code, 401)
+
 
 if __name__ == "__main__":
     unittest.main()

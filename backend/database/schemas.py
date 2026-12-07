@@ -138,6 +138,7 @@ class InteractionSource(str, Enum):
     TEXT = "text"
     OCR = "ocr"
     PROACTIVE_REMINDER = "proactive_reminder"
+    PROACTIVE_CHECKIN = "proactive_checkin"
     MIXED = "mixed"
     UNKNOWN = "unknown"
 
@@ -273,6 +274,12 @@ class MedicationReminderHistoryItem(BaseModel):
     reminder_message: str
     delivery_status: str = Field(default="pending", description="'pending', 'delivered', 'failed'")
     adherence_status: str = Field(default="not_acknowledged", description="'not_acknowledged', 'taken', 'not_taken', 'postponed', 'unknown'")
+    scheduled_time: Optional[str] = None
+    snooze_count: int = 0
+    snooze_minutes: Optional[int] = None
+    snooze_until: Optional[str] = None
+    parent_reminder_id: Optional[str] = None
+    medicines_json: Optional[str] = None
     created_at: str = Field(default_factory=lambda: datetime.now(timezone.utc).isoformat())
     updated_at: str = Field(default_factory=lambda: datetime.now(timezone.utc).isoformat())
 
@@ -286,12 +293,15 @@ class CreateReminderRequest(BaseModel):
     scheduled_datetime: str
     reminder_message: Optional[str] = None
     delivery_status: str = "pending"
+    scheduled_time: Optional[str] = None
+    parent_reminder_id: Optional[str] = None
 
 
 class AcknowledgeReminderRequest(BaseModel):
-    adherence_status: str = Field(..., description="'taken', 'not_taken', 'postponed'")
+    adherence_status: str = Field(..., description="'taken', 'not_taken', 'postponed', 'remind_later'")
     acknowledged_at: Optional[str] = None
     notes: Optional[str] = None
+    snooze_minutes: Optional[int] = None
 
 
 class GenerateReminderMessageRequest(BaseModel):
@@ -311,10 +321,25 @@ class HealthDiaryEntry(BaseModel):
     elder_id: str
     date: str = Field(..., description="YYYY-MM-DD")
     mood_rating: Optional[int] = Field(default=None, ge=1, le=5, description="1 to 5 scale")
-    sleep_quality: Optional[str] = Field(default=None, description="'good', 'restless', 'poor'")
+    sleep_quality: Optional[str] = Field(default=None, description="'good', 'restless', 'poor', or descriptive")
     pain_level: Optional[int] = Field(default=None, ge=0, le=10, description="0 (none) to 10 (severe)")
+    bp_systolic: Optional[int] = Field(default=None, ge=50, le=260, description="Systolic blood pressure (mmHg)")
+    bp_diastolic: Optional[int] = Field(default=None, ge=30, le=160, description="Diastolic blood pressure (mmHg)")
+    blood_sugar: Optional[float] = Field(default=None, ge=20, le=600, description="Blood glucose reading (mg/dL)")
+    blood_sugar_context: Optional[str] = Field(default=None, description="'fasting', 'post_meal', or 'random'")
+    water_intake_glasses: Optional[float] = Field(default=None, gt=0, le=40, description="Water intake in glasses")
+    water_intake_ml: Optional[int] = Field(default=None, gt=0, le=10000, description="Water intake in milliliters")
+    sleep_hours: Optional[float] = Field(default=None, gt=0, le=24, description="Sleep duration in hours")
+    activity_steps: Optional[int] = Field(default=None, ge=0, le=100000, description="Physical activity step count")
+    activity_summary: Optional[str] = Field(default=None, description="Physical activity description, e.g. '20 min walk'")
+    meal_info: Optional[str] = Field(default=None, description="Reported meal or nutrition details")
     notes: Optional[str] = None
+    source: str = Field(default="caregiver", description="'conversation', 'caregiver', or 'sync'")
+    source_message_id: Optional[str] = None
+    entry_hash: Optional[str] = None
+    confidence: Optional[float] = Field(default=None, ge=0.0, le=1.0)
     recorded_at: str = Field(default_factory=lambda: datetime.now(timezone.utc).isoformat())
+    updated_at: Optional[str] = None
 
 
 # ==============================================================================
@@ -324,11 +349,18 @@ class HealthDiaryEntry(BaseModel):
 class CareCheckinRecord(BaseModel):
     id: str
     elder_id: str
-    checkin_type: str = Field(..., description="'hydration', 'mobility', 'meal', 'mood', 'routine'")
+    session_id: Optional[str] = None
+    checkin_type: str = Field(..., description="'hydration', 'mobility', 'meal', 'mood', 'routine', 'personalized_checkin'")
+    period_key: Optional[str] = None
+    slot_index: Optional[int] = None
     prompt_text: str = Field(..., description="Spoken prompt in Malayalam/English")
+    audio_url: Optional[str] = None
     elder_response: Optional[str] = None
-    status: str = Field(default="pending", description="'pending', 'completed', 'dismissed'")
+    status: str = Field(default="pending", description="'pending', 'awaiting_response', 'responded', 'completed', 'dismissed', 'superseded'")
     scheduled_for: str
+    initiated_at: Optional[str] = None
+    delivered_to_client: bool = False
+    exchange_count: int = 0
     completed_at: Optional[str] = None
 
 
@@ -462,6 +494,16 @@ class CaregiverHealthDiaryCreate(BaseModel):
     mood_rating: Optional[int] = Field(default=None, ge=1, le=5)
     sleep_quality: Optional[str] = Field(default=None)
     pain_level: Optional[int] = Field(default=None, ge=0, le=10)
+    bp_systolic: Optional[int] = Field(default=None, ge=50, le=260)
+    bp_diastolic: Optional[int] = Field(default=None, ge=30, le=160)
+    blood_sugar: Optional[float] = Field(default=None, ge=20, le=600)
+    blood_sugar_context: Optional[str] = None
+    water_intake_glasses: Optional[float] = Field(default=None, gt=0, le=40)
+    water_intake_ml: Optional[int] = Field(default=None, gt=0, le=10000)
+    sleep_hours: Optional[float] = Field(default=None, gt=0, le=24)
+    activity_steps: Optional[int] = Field(default=None, ge=0, le=100000)
+    activity_summary: Optional[str] = None
+    meal_info: Optional[str] = None
     notes: Optional[str] = None
 
 
@@ -519,4 +561,33 @@ class EmergencyAlertAcknowledgeRequest(BaseModel):
 
 class EmergencyAlertResolveRequest(BaseModel):
     resolution_notes: Optional[str] = None
+
+
+class SosDeviceRegisterRequest(BaseModel):
+    elder_id: Optional[str] = Field(default=None, description="Target elder ID (required when registered by a caregiver)")
+    device_name: str = Field(default="ESP32 SOS Button", min_length=1, max_length=100)
+
+
+class SosDeviceInfo(BaseModel):
+    device_id: str
+    elder_id: str
+    device_name: str
+    token_prefix: str
+    is_active: bool = True
+    created_by: str
+    created_at: str = Field(default_factory=lambda: datetime.now(timezone.utc).isoformat())
+    last_used_at: Optional[str] = None
+    revoked_at: Optional[str] = None
+
+
+class SosDeviceInDB(SosDeviceInfo):
+    token_hash: str
+
+
+class SosDeviceRegisterResponse(BaseModel):
+    ok: bool = True
+    message: str
+    device: SosDeviceInfo
+    device_token: str = Field(..., description="One-time plaintext device token; store in ESP32 WiFiManager config")
+
 

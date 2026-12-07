@@ -16,7 +16,8 @@ import time
 from datetime import datetime, timezone
 from typing import Dict, List, Any, Optional
 
-from fastapi import APIRouter, Depends, HTTPException, Header, Query, status
+from fastapi import APIRouter, Depends, HTTPException, Query, status
+from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 
 from backend.database.mongodb import get_central_db
 from backend.database.schemas import (
@@ -26,43 +27,152 @@ from backend.database.schemas import (
     EmergencyAlertAcknowledgeRequest,
     EmergencyAlertResolveRequest,
     EmergencyLocation,
+    SosDeviceInDB,
+    SosDeviceRegisterRequest,
+    SosDeviceRegisterResponse,
 )
-from auth.security import (
-    get_current_caregiver_id,
-    decode_access_token,
-)
+try:
+    from auth.security import (
+        get_current_caregiver_id,
+        decode_access_token,
+    )
+except (ImportError, ModuleNotFoundError):
+    from backend.auth.security import (
+        get_current_caregiver_id,
+        decode_access_token,
+    )
 
 logger = logging.getLogger(__name__)
 
 router = APIRouter(tags=["Emergency SOS"])
+bearer_scheme = HTTPBearer(auto_error=False)
 
 # Gender-neutral, reassuring Malayalam confirmation message
 SOS_SPOKEN_MALAYALAM = "സഹായത്തിനായുള്ള സന്ദേശം കെയർഗിവർക്ക് അയച്ചിട്ടുണ്ട്. പേടിക്കേണ്ടതില്ല, ഉടൻ തന്നെ സഹായമെത്തും."
 
 
+def _hash_device_token(raw_token: str) -> str:
+    """Computes SHA-256 hex digest of a raw SOS device token."""
+    return hashlib.sha256(raw_token.encode("utf-8")).hexdigest()
+
+
+def _credentials_to_auth_header(
+    credentials: Optional[HTTPAuthorizationCredentials],
+) -> Optional[str]:
+    """Converts FastAPI HTTPBearer credentials to 'Bearer <token>' header format."""
+    if not credentials or not credentials.credentials:
+        return None
+    return f"Bearer {credentials.credentials}"
+
+
+def _extract_bearer_token(authorization: Optional[str]) -> str:
+    """Extracts a Bearer token from the Authorization header or raises 401."""
+    if not authorization:
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="Missing Authorization header.",
+        )
+    parts = authorization.split()
+    if len(parts) != 2 or parts[0].lower() != "bearer" or not parts[1].strip():
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="Invalid Authorization header format. Expected 'Bearer <token>'.",
+        )
+    return parts[1].strip()
+
+
 def _resolve_elder_id(
     payload: EmergencyAlertCreate,
     authorization: Optional[str] = None,
+    db: Any = None,
 ) -> str:
-    """Extracts verified elder_id from Authorization token or falls back to payload."""
-    if authorization:
-        try:
-            parts = authorization.split()
-            if len(parts) == 2 and parts[0].lower() == "bearer":
-                token_payload = decode_access_token(parts[1])
-                sub = token_payload.get("sub")
-                if sub and (not payload.elder_id or payload.elder_id == "default_elder" or payload.elder_id == sub):
-                    return str(sub)
-        except Exception:
-            pass
+    """
+    Strictly authenticates the caller via either:
+    1. A registered hardware SOS device token (Authorization: Bearer ec_dev_...)
+    2. A valid Elder JWT token (Authorization: Bearer <jwt>)
+    Prevents unauthenticated elder_id spoofing.
+    """
+    token = _extract_bearer_token(authorization)
+    requested_elder_id = payload.elder_id.strip() if payload.elder_id else ""
 
-    if payload.elder_id and payload.elder_id.strip():
-        return payload.elder_id.strip()
+    if token.startswith("ec_dev_"):
+        if db is None:
+            db = get_central_db()
+        device = db.get_sos_device_by_token_hash(_hash_device_token(token))
+        if not device or not device.is_active:
+            raise HTTPException(
+                status_code=status.HTTP_401_UNAUTHORIZED,
+                detail="Invalid or revoked SOS device token.",
+            )
+        if requested_elder_id and requested_elder_id != "default_elder" and requested_elder_id != device.elder_id:
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail="Device token is not authorized for the specified elder.",
+            )
+        db.touch_sos_device_last_used(device.device_id)
+        return device.elder_id
 
-    raise HTTPException(
-        status_code=status.HTTP_400_BAD_REQUEST,
-        detail="Elder identifier is required to trigger an emergency alert.",
-    )
+    token_payload = decode_access_token(token)
+    if token_payload.get("user_type") == "caregiver":
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Caregiver tokens cannot directly trigger elder SOS alerts.",
+        )
+    sub = token_payload.get("sub")
+    if not sub:
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="Token payload missing elder identifier.",
+        )
+    auth_elder_id = str(sub)
+    if requested_elder_id and requested_elder_id != "default_elder" and requested_elder_id != auth_elder_id:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Authenticated elder does not match payload elder_id.",
+        )
+    return auth_elder_id
+
+
+def _resolve_device_manager_elder(
+    authorization: Optional[str],
+    target_elder_id: Optional[str],
+    db: Any,
+) -> tuple[str, str]:
+    """
+    Authenticates an elder or authorized caregiver for SOS device management.
+    Returns (elder_id, actor_label).
+    """
+    token = _extract_bearer_token(authorization)
+    token_payload = decode_access_token(token)
+    sub = token_payload.get("sub")
+    if not sub:
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="Invalid authentication token.",
+        )
+
+    if token_payload.get("user_type") == "caregiver":
+        caregiver_id = str(sub)
+        if not target_elder_id or not target_elder_id.strip():
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail="elder_id is required when a caregiver registers or views an elder's SOS device.",
+            )
+        elder_id = target_elder_id.strip()
+        if not db.is_caregiver_authorized_for_elder(caregiver_id, elder_id):
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail="Access denied: You are not authorized to manage SOS devices for this elder.",
+            )
+        return elder_id, f"caregiver:{caregiver_id}"
+
+    elder_id = str(sub)
+    if target_elder_id and target_elder_id.strip() and target_elder_id.strip() != elder_id:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Access denied: Cannot manage SOS devices for another elder.",
+        )
+    return elder_id, f"elder:{elder_id}"
 
 
 async def _synthesize_sos_audio_bg(audio_id: str, text: str):
@@ -82,7 +192,7 @@ async def _synthesize_sos_audio_bg(audio_id: str, text: str):
 )
 async def trigger_emergency_sos(
     payload: EmergencyAlertCreate,
-    authorization: Optional[str] = Header(default=None),
+    credentials: Optional[HTTPAuthorizationCredentials] = Depends(bearer_scheme),
 ):
     """
     Creates an emergency alert with elder details, timestamp, and location if provided.
@@ -90,7 +200,8 @@ async def trigger_emergency_sos(
     it returns the existing active alert without creating a spam duplicate.
     """
     db = get_central_db()
-    elder_id = _resolve_elder_id(payload, authorization)
+    authorization = _credentials_to_auth_header(credentials)
+    elder_id = _resolve_elder_id(payload, authorization, db=db)
 
     elder = db.get_elder_by_id(elder_id)
     if not elder:
@@ -323,4 +434,103 @@ def resolve_emergency_alert(
         "ok": True,
         "message": f"Alert marked resolved by {caregiver_name}.",
         "alert": updated.model_dump() if updated else None,
+    }
+
+
+# ==============================================================================
+# HARDWARE SOS DEVICE REGISTRATION & AUTHENTICATION (ESP32)
+# ==============================================================================
+
+@router.post(
+    "/api/emergency/devices/register",
+    response_model=SosDeviceRegisterResponse,
+    status_code=status.HTTP_201_CREATED,
+    summary="Register a physical ESP32 SOS button for an elder",
+)
+def register_sos_device(
+    payload: SosDeviceRegisterRequest,
+    credentials: Optional[HTTPAuthorizationCredentials] = Depends(bearer_scheme),
+):
+    """
+    Registers a dedicated hardware SOS button for an elder and returns a one-time
+    revocable device token (`ec_dev_...`) to configure in the ESP32 WiFiManager portal.
+    Only the elder themselves or an authorized linked caregiver may register a device.
+    """
+    db = get_central_db()
+    authorization = _credentials_to_auth_header(credentials)
+    elder_id, actor = _resolve_device_manager_elder(authorization, payload.elder_id, db)
+
+    elder = db.get_elder_by_id(elder_id)
+    if not elder:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail=f"Elder with identifier '{elder_id}' does not exist.",
+        )
+
+    device_id = f"dev_{secrets.token_hex(6)}"
+    raw_token = f"ec_dev_{secrets.token_urlsafe(32)}"
+    token_hash = _hash_device_token(raw_token)
+
+    device = SosDeviceInDB(
+        device_id=device_id,
+        elder_id=elder.elder_id,
+        device_name=payload.device_name.strip(),
+        token_hash=token_hash,
+        token_prefix=raw_token[:14],
+        is_active=True,
+        created_by=actor,
+    )
+    info = db.save_sos_device(device)
+    return SosDeviceRegisterResponse(
+        ok=True,
+        message="Physical SOS device registered. Save the device_token in ESP32 WiFiManager now; it will not be shown again.",
+        device=info,
+        device_token=raw_token,
+    )
+
+
+@router.get(
+    "/api/emergency/devices",
+    summary="List registered physical SOS devices for an elder",
+)
+def list_sos_devices(
+    elder_id: Optional[str] = Query(default=None),
+    credentials: Optional[HTTPAuthorizationCredentials] = Depends(bearer_scheme),
+):
+    """Lists registered SOS devices (without exposing token secrets)."""
+    db = get_central_db()
+    authorization = _credentials_to_auth_header(credentials)
+    resolved_elder_id, _ = _resolve_device_manager_elder(authorization, elder_id, db)
+    devices = db.list_sos_devices_for_elder(resolved_elder_id)
+    return {
+        "ok": True,
+        "elder_id": resolved_elder_id,
+        "devices": [d.model_dump() for d in devices],
+        "count": len(devices),
+    }
+
+
+@router.delete(
+    "/api/emergency/devices/{device_id}",
+    summary="Revoke a registered physical SOS device",
+)
+def revoke_sos_device(
+    device_id: str,
+    credentials: Optional[HTTPAuthorizationCredentials] = Depends(bearer_scheme),
+):
+    """Revokes an ESP32 SOS device token so it can no longer trigger alerts."""
+    db = get_central_db()
+    existing = db.get_sos_device_by_id(device_id)
+    if not existing:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail=f"SOS device '{device_id}' not found.",
+        )
+    authorization = _credentials_to_auth_header(credentials)
+    _resolve_device_manager_elder(authorization, existing.elder_id, db)
+    revoked = db.revoke_sos_device(device_id)
+    return {
+        "ok": True,
+        "message": f"SOS device '{device_id}' revoked.",
+        "device": revoked.model_dump() if revoked else None,
     }

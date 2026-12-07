@@ -5,7 +5,8 @@ import asyncio
 import uuid
 import hashlib
 import httpx
-from typing import Optional
+from contextlib import asynccontextmanager
+from typing import Any, Optional
 
 from datetime import datetime, timezone, timedelta
 from dotenv import load_dotenv
@@ -33,6 +34,8 @@ try:
         router as ocr_router,
         active_ocr_contexts,
         detect_medicine_intent,
+        extract_snooze_minutes,
+        disambiguate_medication_response_with_llm,
         match_prescribed_medicines,
         match_medicine_query,
         serialize_prescribed_record,
@@ -45,11 +48,16 @@ try:
     )
     from modules.ddi_service import (
         DDICheckResult,
+        evaluate_current_medicines_interactions,
         evaluate_interaction_query,
         extract_medicine_from_interaction_query,
+        is_current_medicines_pair_query,
     )
     from emergency import emergency_router
     from medications.router import router as medications_router
+    from proactive_care import router as proactive_router, get_proactive_engine
+    from health_diary_extractor import process_conversational_health_diary
+    from sentiment.weekly_reports import weekly_report_scheduler_loop
 except ImportError:
     from backend.sentiment import (
         sentiment_router,
@@ -64,6 +72,8 @@ except ImportError:
         router as ocr_router,
         active_ocr_contexts,
         detect_medicine_intent,
+        extract_snooze_minutes,
+        disambiguate_medication_response_with_llm,
         match_prescribed_medicines,
         match_medicine_query,
         serialize_prescribed_record,
@@ -76,11 +86,16 @@ except ImportError:
     )
     from backend.modules.ddi_service import (
         DDICheckResult,
+        evaluate_current_medicines_interactions,
         evaluate_interaction_query,
         extract_medicine_from_interaction_query,
+        is_current_medicines_pair_query,
     )
     from backend.emergency import emergency_router
     from backend.medications.router import router as medications_router
+    from backend.proactive_care import router as proactive_router, get_proactive_engine
+    from backend.health_diary_extractor import process_conversational_health_diary
+    from backend.sentiment.weekly_reports import weekly_report_scheduler_loop
 
 # ---------------------------------------------------------
 # LOAD ENVIRONMENT VARIABLES
@@ -107,17 +122,67 @@ MODEL_NAME = os.getenv("GEMINI_MODEL", "gemini-3.5-flash")
 # GEMINI CLIENT
 # ---------------------------------------------------------
 
-client = genai.Client(
-    api_key=GEMINI_API_KEY
-)
+try:
+    client = genai.Client(
+        api_key=GEMINI_API_KEY,
+        http_options=types.HttpOptions(timeout=15000),
+    )
+except Exception:
+    client = genai.Client(
+        api_key=GEMINI_API_KEY
+    )
 
 
 # ---------------------------------------------------------
 # FASTAPI
 # ---------------------------------------------------------
 
+def _bind_proactive_runtime():
+    engine = get_proactive_engine()
+    engine.bind_runtime(
+        llm_client_getter=lambda: client,
+        model_name=MODEL_NAME,
+        prompt_builder=_build_personalized_system_prompt,
+        reply_extractor=_extract_clean_reply_from_response,
+        dialogue_sanitizer=_sanitize_dialogue_text,
+        tts_generator=lambda text: _generate_tts_audio(text),
+        tts_text_cache=tts_text_cache,
+        audio_data_cache=audio_data_cache,
+        db_provider=lambda: get_central_db(),
+    )
+    return engine
+
+
+@asynccontextmanager
+async def lifespan(app: FastAPI):
+    stop_event = asyncio.Event()
+    scheduler_task = None
+    weekly_report_task = None
+    engine = get_proactive_engine()
+    if engine._prompt_builder is None:
+        _bind_proactive_runtime()
+    if os.getenv("PROACTIVE_SCHEDULER_ENABLED", "1") != "0":
+        scheduler_task = asyncio.create_task(engine.scheduler_loop(stop_event))
+    if os.getenv("WEEKLY_REPORT_SCHEDULER_ENABLED", "1") != "0":
+        weekly_report_task = asyncio.create_task(
+            weekly_report_scheduler_loop(stop_event, db_provider=get_central_db)
+        )
+    try:
+        yield
+    finally:
+        stop_event.set()
+        for t in (scheduler_task, weekly_report_task):
+            if t is not None:
+                t.cancel()
+                try:
+                    await t
+                except asyncio.CancelledError:
+                    pass
+
+
 app = FastAPI(
-    title="ElderCare Copilot API"
+    title="ElderCare Copilot API",
+    lifespan=lifespan,
 )
 
 
@@ -154,6 +219,9 @@ app.include_router(emergency_router)
 # Mount Medications & Proactive Reminders router
 app.include_router(medications_router)
 
+# Mount Proactive Check-ins router
+app.include_router(proactive_router)
+
 # Mount caregiver web dashboard static files
 dashboard_dir = Path(__file__).resolve().parent.parent / "caregiver-dashboard"
 if dashboard_dir.exists():
@@ -177,6 +245,7 @@ class ChatRequest(BaseModel):
     message_id: Optional[str] = None
     interaction_type: Optional[str] = None
     interaction_source: Optional[str] = None
+    pending_reminder_id: Optional[str] = None
 
 
 class ChatResponse(BaseModel):
@@ -185,6 +254,8 @@ class ChatResponse(BaseModel):
     message_id: Optional[str] = None
     session_id: Optional[str] = None
     timestamp: Optional[str] = None
+    follow_up_messages: list[dict[str, Any]] = []
+    reminder_action: Optional[dict[str, Any]] = None
 
 
 class TtsRequest(BaseModel):
@@ -296,18 +367,24 @@ ELDER PROFILE & PERSONALIZATION:
 def _build_ddi_clinical_context(ddi_result: DDICheckResult) -> str:
     """Formats verified DDI check output into strict clinical instructions for Gemini."""
     status_val = ddi_result.status
-    queried = ddi_result.queried_medicine or "unknown"
+    is_current_pair_check = ddi_result.queried_medicine == "__CURRENT_MEDS__"
+    queried = (
+        "Pairwise check across elder's current prescribed medicines"
+        if is_current_pair_check
+        else (ddi_result.queried_medicine or "unknown")
+    )
     current_str = ", ".join(ddi_result.current_medicines) if ddi_result.current_medicines else "None recorded"
 
     if status_val == "interaction_found":
         details = []
         for idx, item in enumerate(ddi_result.interactions, start=1):
+            med_a = item.get("queried_medicine") or "medicine"
             other = item.get("matched_current_medicine") or item.get("interacting_drug") or "current medicine"
             sev = item.get("severity") or ""
             eff = item.get("effect") or ""
             desc = item.get("description") or ""
             rec = item.get("recommendation") or ""
-            parts = [f"{idx}. Interacts with: {other}"]
+            parts = [f"{idx}. {med_a} <-> {other}" if is_current_pair_check else f"{idx}. Interacts with: {other}"]
             if sev:
                 parts.append(f"Severity: {sev}")
             if eff:
@@ -333,6 +410,17 @@ def _build_ddi_clinical_context(ddi_result: DDICheckResult) -> str:
         )
 
     if status_val == "no_interaction":
+        if is_current_pair_check:
+            return (
+                "[Verified DDI Check Result]\n"
+                "- Status: no_interaction (current medicines pairwise check)\n"
+                f"- Elder current medicines checked: {current_str}\n"
+                "- RESPONSE RULES (MANDATORY):\n"
+                "  1. State clearly the elder's current prescribed medicines listed above and that no known interaction was identified between them in the available database.\n"
+                "  2. Explicitly do NOT claim that the combination is guaranteed completely risk-free; advise confirming with their doctor or pharmacist if they have any concerns.\n"
+                "  3. Do NOT invent interaction records or medical conclusions.\n"
+                "  4. Reply in warm, clear conversational Malayalam (or English if the elder spoke English), 2 to 4 short TTS-friendly sentences with no markdown or bullet symbols."
+            )
         return (
             "[Verified DDI Check Result]\n"
             f"- Status: no_interaction\n"
@@ -412,7 +500,9 @@ def _build_ddi_fallback_reply(
     is_english: bool = False,
 ) -> str:
     """Deterministic grounded fallback response when Gemini API is unavailable."""
+    is_current_pair_check = ddi_result.queried_medicine == "__CURRENT_MEDS__"
     queried = ddi_result.queried_medicine or "ഈ മരുന്ന്"
+    current_str = ", ".join(ddi_result.current_medicines) if ddi_result.current_medicines else "നിലവിലെ മരുന്നുകൾ"
     status_val = ddi_result.status
 
     if status_val == "interaction_found":
@@ -420,30 +510,42 @@ def _build_ddi_fallback_reply(
         if is_english:
             parts = []
             for it in items:
+                med_a = it.get("queried_medicine") if is_current_pair_check else queried
                 other = it.get("matched_current_medicine") or it.get("interacting_drug") or "your current medicine"
                 sev = it.get("severity")
                 desc = it.get("description") or it.get("effect") or ""
                 sev_txt = f" ({sev} severity)" if sev else ""
                 desc_txt = f" {desc}" if desc else ""
-                parts.append(f"{queried} may interact with {other}{sev_txt}.{desc_txt}")
+                parts.append(f"{med_a} may interact with {other}{sev_txt}.{desc_txt}")
             joined = " ".join(parts)
-            return f"Please be careful! {joined} Please consult your doctor or pharmacist before starting {queried}."
+            return f"Please be careful! {joined} Please consult your doctor or pharmacist."
 
         parts = []
         for it in items:
+            med_a = it.get("queried_medicine") if is_current_pair_check else queried
             other = it.get("matched_current_medicine") or it.get("interacting_drug") or "നിലവിലെ മരുന്ന്"
             sev = it.get("severity")
             desc = it.get("description") or it.get("effect") or ""
             sev_txt = f" തീവ്രത: {sev}." if sev else ""
             desc_txt = f" {desc}" if desc else ""
-            parts.append(f"{queried}, നിങ്ങൾ കഴിക്കുന്ന {other} എന്ന മരുന്നുമായി ഇടപെടാൻ സാധ്യതയുണ്ട്.{sev_txt}{desc_txt}")
+            parts.append(f"{med_a}, {other} എന്നീ മരുന്നുകൾ തമ്മിൽ ഇടപെടാൻ സാധ്യതയുണ്ട്.{sev_txt}{desc_txt}")
         joined = " ".join(parts)
         return (
             f"ശ്രദ്ധിക്കണേ {salutation}! {joined} "
-            f"അതുകൊണ്ട് ഡോക്ടറോട് അല്ലെങ്കിൽ ഫാർമസിസ്റ്റിനോട് ചോദിക്കാതെ {queried} കഴിച്ചു തുടങ്ങരുത് കേട്ടോ."
+            "അതുകൊണ്ട് ദയവായി ഡോക്ടറോടോ ഫാർമസിസ്റ്റിനോടോ ചോദിച്ച് ഉറപ്പുവരുത്തണേ."
         )
 
     if status_val == "no_interaction":
+        if is_current_pair_check:
+            if is_english:
+                return (
+                    f"No known interaction was identified in our available database among your current medicines ({current_str}). "
+                    "However, please confirm with your doctor or pharmacist if you have any concerns."
+                )
+            return (
+                f"{salutation}, നിങ്ങൾ നിലവിൽ കഴിക്കുന്ന മരുന്നുകളായ {current_str} തമ്മിൽ അറിയപ്പെടുന്ന ഇടപെടലുകൾ ഒന്നും ലഭ്യമായ ഡാറ്റാബേസിൽ കണ്ടെത്തിയിട്ടില്ല. "
+                "എന്നാൽ എന്തെങ്കിലും സംശയമുണ്ടെങ്കിൽ ഡോക്ടറോടോ ഫാർമസിസ്റ്റിനോടോ ചോദിച്ച് ഉറപ്പുവരുത്തണേ."
+            )
         if is_english:
             return (
                 f"No known interaction was identified in our available database between {queried} and your recorded medicines. "
@@ -841,12 +943,16 @@ def _record_messages_to_central_db(
     assistant_message_id: Optional[str] = None,
     interaction_type: Optional[str] = None,
     interaction_source: Optional[str] = None,
+    user_timestamp: Optional[str] = None,
+    assistant_timestamp: Optional[str] = None,
 ):
     try:
         db = get_central_db()
-        now_iso = datetime.now(timezone.utc).isoformat()
-        u_id = user_message_id or f"msg_{elder_id}_{int(datetime.now(timezone.utc).timestamp()*1000)}_u"
-        a_id = assistant_message_id or (f"{user_message_id}_a" if user_message_id else f"msg_{elder_id}_{int(datetime.now(timezone.utc).timestamp()*1000)}_a")
+        now_dt = datetime.now(timezone.utc)
+        u_ts = user_timestamp or now_dt.isoformat()
+        a_ts = assistant_timestamp or (now_dt + timedelta(milliseconds=1)).isoformat()
+        u_id = user_message_id or f"msg_{elder_id}_{int(now_dt.timestamp()*1000)}_u"
+        a_id = assistant_message_id or (f"{user_message_id}_a" if user_message_id else f"msg_{elder_id}_{int(now_dt.timestamp()*1000)}_a")
         meta = {
             "interaction_type": interaction_type or "user_initiated",
             "interaction_source": interaction_source or "unknown",
@@ -857,7 +963,7 @@ def _record_messages_to_central_db(
             session_id=session_id,
             role=MessageRole.USER,
             text=user_text,
-            timestamp=now_iso,
+            timestamp=u_ts,
             metadata=meta,
         )
         db.save_chat_message(u_msg)
@@ -868,12 +974,71 @@ def _record_messages_to_central_db(
             role=MessageRole.ASSISTANT,
             text=assistant_text,
             audio_url=audio_url,
-            timestamp=now_iso,
+            timestamp=a_ts,
             metadata=meta,
         )
         db.save_chat_message(a_msg)
     except Exception as e:
         print(f"Background central DB message record error: {e}")
+
+
+_FOOD_OR_MEAL_TERMS = (
+    "ദോശ", "ഇഡ്ഡലി", "ചോറ്", "ചായ", "കാപ്പി", "ഭക്ഷണം", "ആഹാരം",
+    "വെള്ളം", "പാൽ", "കറി", "ഉപ്പുമാവ്", "അപ്പം", "പുട്ട്", "പഴം", "ബിസ്കറ്റ്",
+    "breakfast", "lunch", "dinner", "tea", "coffee", "food", "meal", "water", "rice", "dosa", "idli",
+)
+
+
+def _should_acknowledge_reminder_in_chat(
+    user_msg: str,
+    active_rem: Any,
+    has_med_keywords: bool,
+    target_record: Optional[dict[str, Any]],
+    merged_history: list[dict[str, str]],
+) -> bool:
+    """
+    Prevents normal food/daily-life conversation turns (e.g. 'ഞാൻ ദോശ കഴിച്ചു')
+    or stale unacknowledged reminders from hijacking back-to-back normal chats.
+    """
+    lower = (user_msg or "").lower()
+    med_name_mentioned = bool(
+        active_rem
+        and getattr(active_rem, "medicine_name", None)
+        and active_rem.medicine_name.lower() in lower
+    )
+    mentions_medicine = has_med_keywords or (target_record is not None) or med_name_mentioned
+
+    if any(term in lower for term in _FOOD_OR_MEAL_TERMS) and not mentions_medicine:
+        return False
+
+    if mentions_medicine:
+        return True
+
+    if active_rem is None:
+        return False
+
+    # Without explicit medicine words, only match a recently delivered reminder (<= 20 min)
+    # or when the immediately preceding assistant turn was a medication reminder.
+    ref_iso = getattr(active_rem, "notification_delivered_at", None) or getattr(active_rem, "scheduled_datetime", None)
+    if ref_iso:
+        try:
+            ref_dt = datetime.fromisoformat(str(ref_iso).replace("Z", "+00:00"))
+            if ref_dt.tzinfo is None:
+                ref_dt = ref_dt.replace(tzinfo=timezone.utc)
+            age_secs = (datetime.now(timezone.utc) - ref_dt.astimezone(timezone.utc)).total_seconds()
+            if 0 <= age_secs <= 20 * 60:
+                return True
+        except Exception:
+            pass
+
+    for h in reversed(merged_history):
+        if h.get("role") != "user":
+            last_bot = (h.get("text") or "").lower()
+            if "കഴിക്കേണ്ട സമയമായി" in last_bot or "മരുന്ന്" in last_bot or "കഴിച്ചോ" in last_bot:
+                return True
+            break
+
+    return False
 
 
 @app.post(
@@ -894,7 +1059,16 @@ async def chat(request: ChatRequest, background_tasks: BackgroundTasks):
         session_id,
     )
 
+    proactive_engine = get_proactive_engine()
+    if proactive_engine._prompt_builder is None:
+        _bind_proactive_runtime()
+
     try:
+        merged_history, active_checkin_id = proactive_engine.prepare_chat_context(
+            elder_id=elder_id,
+            session_id=session_id,
+            client_history=request.history,
+        )
         response = None
         candidate_models = [
             MODEL_NAME,
@@ -912,7 +1086,7 @@ async def chat(request: ChatRequest, background_tasks: BackgroundTasks):
         med_intent = detect_medicine_intent(user_msg)
         is_explicit_med_intent = med_intent in ("INTENT_DOSE", "INTENT_TIMING", "INTENT_INTERACTION", "INTENT_SIDE_EFFECT", "INTENT_PURPOSE")
         has_med_keywords = any(kw in user_msg.lower() for kw in [
-            "മരുന്ന്", "മരുന്നുകൾ", "ഗുളിക", "ഗുളികകൾ", "medicine", "medicines",
+            "മരുന്ന്", "മരുന്ന", "മരുന്നുകൾ", "ഗുളിക", "ഗുളികകൾ", "medicine", "medicines",
             "tablet", "tablets", "capsule", "syrup", "കുറിപ്പടി", "prescription",
             "ഡോസ് എത്ര", "എത്ര ഡോസ്", "prescribed dose", "dosage"
         ])
@@ -962,13 +1136,19 @@ async def chat(request: ChatRequest, background_tasks: BackgroundTasks):
                 existing_medicines=existing_med_names,
                 active_ocr_medicine=active_ocr_med,
             )
-            ddi_result = evaluate_interaction_query(
-                queried_medicine=queried_med,
-                existing_medicines=existing_med_names if meds_available else None,
-                meds_available=meds_available,
-                is_ambiguous=ddi_ambiguous,
-                ambiguous_candidates=ddi_ambig_candidates,
-            )
+            if not queried_med and not ddi_ambiguous and is_current_medicines_pair_query(user_msg):
+                ddi_result = evaluate_current_medicines_interactions(
+                    existing_medicines=existing_med_names if meds_available else None,
+                    meds_available=meds_available,
+                )
+            else:
+                ddi_result = evaluate_interaction_query(
+                    queried_medicine=queried_med,
+                    existing_medicines=existing_med_names if meds_available else None,
+                    meds_available=meds_available,
+                    is_ambiguous=ddi_ambiguous,
+                    ambiguous_candidates=ddi_ambig_candidates,
+                )
 
         # Check if user is asking about an unprescribed medicine (for non-DDI queries)
         unprescribed_med = None if ddi_result is not None else detect_unprescribed_medicine_in_query(
@@ -1039,43 +1219,119 @@ async def chat(request: ChatRequest, background_tasks: BackgroundTasks):
 
         # Authoritative caregiver-prescribed clinical response
         direct_med_reply = None
+        reminder_action_info: Optional[dict[str, Any]] = None
+
+        # Lookup active delivered unacknowledged reminder if needed
+        history_list = db.get_reminder_history(elder_id, limit=5) if db is not None else []
+        active_rem = None
+        if request.pending_reminder_id and db is not None:
+            cand_rem = db.get_reminder_history_by_id(request.pending_reminder_id)
+            if cand_rem and cand_rem.user_id == elder_id and cand_rem.adherence_status == "not_acknowledged":
+                active_rem = cand_rem
+        if active_rem is None:
+            active_rem = next(
+                (r for r in history_list if r.delivery_status == "delivered" and r.adherence_status == "not_acknowledged"),
+                None,
+            )
+
+        # If rule-based intent was general/ambiguous while an active reminder awaits confirmation,
+        # reuse existing Gemini LLM only when necessary (never for ordinary food statements).
+        llm_snooze_minutes: Optional[int] = None
+        is_ambiguous_reminder_reply = False
+        if (
+            med_intent == "INTENT_GENERAL"
+            and active_rem is not None
+            and ddi_result is None
+            and not unprescribed_med
+            and _should_acknowledge_reminder_in_chat(
+                user_msg=user_msg,
+                active_rem=active_rem,
+                has_med_keywords=has_med_keywords,
+                target_record=target_record,
+                merged_history=merged_history,
+            )
+        ):
+            llm_label, llm_snooze_minutes = await asyncio.to_thread(
+                disambiguate_medication_response_with_llm,
+                user_msg,
+                client,
+                MODEL_NAME,
+                active_rem.reminder_message,
+            )
+            if llm_label == "TAKEN":
+                med_intent = "INTENT_ACKNOWLEDGE_TAKEN"
+            elif llm_label == "NOT_TAKEN":
+                med_intent = "INTENT_ACKNOWLEDGE_NOT_TAKEN"
+            elif llm_label == "REMIND_LATER":
+                med_intent = "INTENT_ACKNOWLEDGE_POSTPONE"
+            elif llm_label == "AMBIGUOUS" and request.pending_reminder_id:
+                is_ambiguous_reminder_reply = True
 
         # Check for Medication Reminder Acknowledgement in conversational speech
-        if med_intent in ("INTENT_ACKNOWLEDGE_TAKEN", "INTENT_ACKNOWLEDGE_NOT_TAKEN", "INTENT_ACKNOWLEDGE_POSTPONE"):
-            history_list = db.get_reminder_history(elder_id, limit=5)
-            # Find the most recent active/pending/unacknowledged reminder, or latest
-            active_rem = next((r for r in history_list if r.adherence_status == "not_acknowledged"), (history_list[0] if history_list else None))
-            rem_med_name = active_rem.medicine_name if active_rem else target_name
+        if is_ambiguous_reminder_reply and active_rem is not None:
+            direct_med_reply = (
+                f"ക്ഷമിക്കണം {salutation}, അത് വ്യക്തമായി മനസ്സിലായില്ല. "
+                "മരുന്ന് കഴിച്ചോ, കഴിച്ചില്ലേ, അതോ പിന്നീട് ഓർമ്മിപ്പിക്കണോ എന്ന് ഒരിക്കൽ കൂടി പറയാമോ?"
+            )
+            reminder_action_info = {
+                "status": "ambiguous",
+                "reminder_id": active_rem.reminder_id,
+            }
+        elif med_intent in ("INTENT_ACKNOWLEDGE_TAKEN", "INTENT_ACKNOWLEDGE_NOT_TAKEN", "INTENT_ACKNOWLEDGE_POSTPONE"):
+            if _should_acknowledge_reminder_in_chat(
+                user_msg=user_msg,
+                active_rem=active_rem,
+                has_med_keywords=has_med_keywords,
+                target_record=target_record,
+                merged_history=merged_history,
+            ):
+                rem_med_name = active_rem.medicine_name if active_rem else target_name
 
-            if med_intent == "INTENT_ACKNOWLEDGE_TAKEN":
-                if active_rem:
-                    db.acknowledge_reminder_history(
-                        reminder_id=active_rem.reminder_id,
-                        adherence_status="taken",
-                        notes="Acknowledged as taken via conversational voice chat",
-                    )
-                direct_med_reply = f"{salutation}, മിടുക്കൻ! {rem_med_name} മരുന്ന് കഴിച്ച വിവരം ഞാൻ കുറിച്ചു വെച്ചിട്ടുണ്ട്. ആരോഗ്യം നന്നായി ശ്രദ്ധിക്കണേ!"
+                if med_intent == "INTENT_ACKNOWLEDGE_TAKEN":
+                    if active_rem:
+                        db.acknowledge_reminder_history(
+                            reminder_id=active_rem.reminder_id,
+                            adherence_status="taken",
+                            notes="Acknowledged as taken via conversational voice chat",
+                        )
+                        reminder_action_info = {
+                            "status": "taken",
+                            "reminder_id": active_rem.reminder_id,
+                        }
+                    med_label = f"{rem_med_name} മരുന്ന്" if rem_med_name and rem_med_name != "മരുന്ന്" else "മരുന്ന്"
+                    direct_med_reply = f"{salutation}, മിടുക്കൻ! {med_label} കഴിച്ച വിവരം ഞാൻ കുറിച്ചു വെച്ചിട്ടുണ്ട്. ആരോഗ്യം നന്നായി ശ്രദ്ധിക്കണേ!"
 
-            elif med_intent == "INTENT_ACKNOWLEDGE_NOT_TAKEN":
-                if active_rem:
-                    db.acknowledge_reminder_history(
-                        reminder_id=active_rem.reminder_id,
-                        adherence_status="not_taken",
-                        notes="Acknowledged as not taken via conversational voice chat",
+                elif med_intent == "INTENT_ACKNOWLEDGE_NOT_TAKEN":
+                    if active_rem:
+                        db.acknowledge_reminder_history(
+                            reminder_id=active_rem.reminder_id,
+                            adherence_status="not_taken",
+                            notes="Acknowledged as not taken via conversational voice chat",
+                        )
+                        reminder_action_info = {
+                            "status": "not_taken",
+                            "reminder_id": active_rem.reminder_id,
+                        }
+                    direct_med_reply = (
+                        f"ശരി {salutation}, ഞാൻ ഇത് രേഖപ്പെടുത്തിയിട്ടുണ്ട്. സമയം കിട്ടുമ്പോൾ നിർദേശിച്ച അളവിൽ കഴിക്കാൻ മറക്കരുതേ. "
+                        "മരുന്ന് കഴിക്കാതിരുന്നാൽ അധിക ഡോസ് ഒരിക്കലും കഴിക്കരുത് കേട്ടോ. എന്തെങ്കിലും അസ്വസ്ഥതകൾ ഉണ്ടെങ്കിൽ ഉടൻ പറയണേ."
                     )
-                direct_med_reply = (
-                    f"ശരി {salutation}, ഞാൻ ഇത് രേഖപ്പെടുത്തിയിട്ടുണ്ട്. സമയം കിട്ടുമ്പോൾ നിർദേശിച്ച അളവിൽ കഴിക്കാൻ മറക്കരുതേ. "
-                    "മരുന്ന് കഴിക്കാതിരുന്നാൽ അധിക ഡോസ് ഒരിക്കലും കഴിക്കരുത് കേട്ടോ. എന്തെങ്കിലും അസ്വസ്ഥതകൾ ഉണ്ടെങ്കിൽ ഉടൻ പറയണേ."
-                )
 
-            elif med_intent == "INTENT_ACKNOWLEDGE_POSTPONE":
-                if active_rem:
-                    db.acknowledge_reminder_history(
-                        reminder_id=active_rem.reminder_id,
-                        adherence_status="postponed",
-                        notes="Postponed/snoozed via conversational voice chat",
-                    )
-                direct_med_reply = f"ശരി {salutation}, ഞാൻ അൽപം കഴിഞ്ഞ് വീണ്ടും ഓർമ്മിപ്പിക്കാം. മറക്കരുതേ!"
+                elif med_intent == "INTENT_ACKNOWLEDGE_POSTPONE":
+                    snooze_mins = llm_snooze_minutes or extract_snooze_minutes(user_msg, default_minutes=10)
+                    if active_rem:
+                        db.acknowledge_reminder_history(
+                            reminder_id=active_rem.reminder_id,
+                            adherence_status="postponed",
+                            notes=f"Postponed/snoozed by {snooze_mins} minutes via conversational voice chat",
+                            snooze_minutes=snooze_mins,
+                        )
+                        reminder_action_info = {
+                            "status": "remind_later",
+                            "reminder_id": active_rem.reminder_id,
+                            "snooze_minutes": snooze_mins,
+                        }
+                    direct_med_reply = f"ശരി {salutation}, ഞാൻ {snooze_mins} മിനിറ്റ് കഴിഞ്ഞ് വീണ്ടും ഓർമ്മിപ്പിക്കാം. മറക്കരുതേ!"
 
         elif ddi_result is None and (is_explicit_med_intent or has_med_keywords or med_intent == "INTENT_LIST" or unprescribed_med):
             if is_ambiguous and candidates:
@@ -1114,7 +1370,7 @@ async def chat(request: ChatRequest, background_tasks: BackgroundTasks):
                     f"കെയർഗിവർ നൽകിയ വിവരങ്ങൾ പ്രകാരം {salutation}ന്റെ കുറിപ്പടിയിലുള്ള മരുന്നുകൾ ഇവയാണ്: {med_list_str}. "
                     "ഇതിൽ ഏത് മരുന്നിനെക്കുറിച്ചാണ് വിശദമായി അറിയേണ്ടത് എന്ന് ചോദിക്കാമോ?"
                 )
-            elif not target_record and prescribed_records and (med_intent in ("INTENT_DOSE", "INTENT_TIMING") or "മരുന്ന്" in user_msg.lower()):
+            elif not target_record and prescribed_records and (med_intent in ("INTENT_DOSE", "INTENT_TIMING") or has_med_keywords):
                 med_list_str = ", ".join([f"{p.get('name', 'മരുന്ന്')} ({p.get('dosage', '')})" for p in prescribed_records])
                 direct_med_reply = (
                     f"കെയർഗിവർ നൽകിയ വിവരങ്ങൾ പ്രകാരം {salutation}ന്റെ ലിസ്റ്റിൽ താഴെ പറയുന്ന മരുന്നുകളുണ്ട്: {med_list_str}. "
@@ -1128,11 +1384,56 @@ async def chat(request: ChatRequest, background_tasks: BackgroundTasks):
 
         ack_text = "മനസ്സിലായി, നിർദേശങ്ങൾ ഞാൻ പാലിക്കാം."
 
+        diary_outcome = None
+        if not direct_med_reply and ddi_result is None and db is not None:
+            try:
+                diary_outcome = await process_conversational_health_diary(
+                    db=db,
+                    elder_id=elder_id,
+                    user_msg=user_msg,
+                    message_id=request.message_id,
+                    recent_history=merged_history,
+                    llm_client=client,
+                    model_name=MODEL_NAME,
+                )
+            except Exception as diary_err:
+                print(f"Health diary extraction notice: {diary_err}")
+
         if direct_med_reply:
             reply_text = direct_med_reply
         else:
             # Build multi-turn conversational contents
             contents = []
+
+            if diary_outcome and diary_outcome.needs_clarification and diary_outcome.clarification_prompt:
+                diary_ctx = (
+                    "[Health Diary Clarification Context: The elder mentioned a health reading or intake "
+                    "that was ambiguous or incomplete. Do NOT guess or assume a number. Gently ask this "
+                    f"clarification question naturally in your reply: {diary_outcome.clarification_prompt}]"
+                )
+                contents.append(types.Content(
+                    role="user",
+                    parts=[types.Part.from_text(text=diary_ctx)]
+                ))
+                contents.append(types.Content(
+                    role="model",
+                    parts=[types.Part.from_text(text=ack_text)]
+                ))
+            elif diary_outcome and diary_outcome.saved_status in ("created", "corrected"):
+                action_word = "corrected" if diary_outcome.saved_status == "corrected" else "saved"
+                diary_ctx = (
+                    f"[Health Diary Context: Confirmed health fields ({list(diary_outcome.validated_fields.keys())}) "
+                    f"for {diary_outcome.target_date} were {action_word}. Acknowledge warmly and briefly as part of "
+                    "natural conversation without sounding clinical or robotic.]"
+                )
+                contents.append(types.Content(
+                    role="user",
+                    parts=[types.Part.from_text(text=diary_ctx)]
+                ))
+                contents.append(types.Content(
+                    role="model",
+                    parts=[types.Part.from_text(text=ack_text)]
+                ))
 
             # Clinical context note: verified DDI check or identified/prescribed medicine
             if ddi_result is not None:
@@ -1176,12 +1477,12 @@ async def chat(request: ChatRequest, background_tasks: BackgroundTasks):
                     parts=[types.Part.from_text(text=ack_text)]
                 ))
 
-            if request.history:
-                for h in request.history[-30:]:
-                    role = "user" if h.role == "user" else "model"
+            if merged_history:
+                for h in merged_history[-30:]:
+                    role = "user" if h.get("role") == "user" else "model"
                     contents.append(types.Content(
                         role=role,
-                        parts=[types.Part.from_text(text=h.text)]
+                        parts=[types.Part.from_text(text=h.get("text", ""))]
                     ))
             contents.append(types.Content(
                 role="user",
@@ -1289,8 +1590,12 @@ async def chat(request: ChatRequest, background_tasks: BackgroundTasks):
         )
         effective_interaction_source = request.interaction_source or "unknown"
 
-        # Persist conversation to central database asynchronously (updates existing session record)
-        background_tasks.add_task(
+        turn_dt = datetime.now(timezone.utc)
+        user_ts = turn_dt.isoformat()
+        assistant_ts = (turn_dt + timedelta(milliseconds=1)).isoformat()
+
+        # Persist conversation to central database before evaluating post-turn reminder boundary
+        await asyncio.to_thread(
             _record_messages_to_central_db,
             elder_id,
             session_id,
@@ -1301,6 +1606,16 @@ async def chat(request: ChatRequest, background_tasks: BackgroundTasks):
             assistant_message_id,
             effective_interaction_type,
             effective_interaction_source,
+            user_ts,
+            assistant_ts,
+        )
+
+        follow_ups = await proactive_engine.finalize_chat_turn(
+            elder_id=elder_id,
+            session_id=session_id,
+            user_msg=user_msg,
+            active_checkin_id=active_checkin_id,
+            now_dt=turn_dt + timedelta(milliseconds=2),
         )
 
         return ChatResponse(
@@ -1308,7 +1623,9 @@ async def chat(request: ChatRequest, background_tasks: BackgroundTasks):
             audio_url=audio_url,
             message_id=assistant_message_id,
             session_id=session_id,
-            timestamp=datetime.now(timezone.utc).isoformat(),
+            timestamp=assistant_ts,
+            follow_up_messages=follow_ups,
+            reminder_action=reminder_action_info,
         )
 
     except Exception as e:
@@ -1317,6 +1634,8 @@ async def chat(request: ChatRequest, background_tasks: BackgroundTasks):
             status_code=500,
             detail="Gemini API request failed"
         )
+    finally:
+        proactive_engine.clear_in_flight(elder_id)
 
 
 # ---------------------------------------------------------
@@ -1414,3 +1733,6 @@ async def tts_options():
             "Access-Control-Allow-Headers": "*",
         },
     )
+
+
+_bind_proactive_runtime()

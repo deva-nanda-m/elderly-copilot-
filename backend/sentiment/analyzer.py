@@ -177,14 +177,28 @@ Respond ONLY with a JSON object with keys:
 
         for model in self.candidate_models:
             try:
-                response = self.client.models.generate_content(
-                    model=model,
-                    contents=prompt,
-                    config=types.GenerateContentConfig(
+                cfg_kwargs: Dict[str, Any] = {
+                    "system_instruction": self.SYSTEM_INSTRUCTION,
+                    "temperature": 0.1,
+                    "max_output_tokens": 300,
+                    "response_mime_type": "application/json",
+                }
+                try:
+                    cfg_kwargs["thinking_config"] = types.ThinkingConfig(thinking_budget=0)
+                except Exception:
+                    pass
+                try:
+                    gen_cfg = types.GenerateContentConfig(**cfg_kwargs)
+                except Exception:
+                    gen_cfg = types.GenerateContentConfig(
                         system_instruction=self.SYSTEM_INSTRUCTION,
                         temperature=0.1,
                         max_output_tokens=300,
-                    ),
+                    )
+                response = self.client.models.generate_content(
+                    model=model,
+                    contents=prompt,
+                    config=gen_cfg,
                 )
 
                 if response and response.text:

@@ -763,9 +763,11 @@ function fmtTime(t){
 const navItems = [
   {id:'dashboard', label:'Dashboard', icon:'grid'},
   {id:'elders', label:'Elders', icon:'user'},
+  {id:'health-diary', label:'Health Diary', icon:'heart'},
   {id:'medication', label:'Medication', icon:'pill'},
   {id:'reminders', label:'Reminders', icon:'clock'},
   {id:'analytics', label:'Analytics', icon:'bar'},
+  {id:'weekly-reports', label:'Weekly Reports', icon:'calendar'},
   {id:'conversations', label:'Conversations', icon:'message'},
 ];
 
@@ -990,7 +992,7 @@ async function fetchAuthorizedElders(){
         conditions: item.medical_notes
           ? [{ name: 'Medical History', status: 'STABLE', desc: item.medical_notes }]
           : [{ name: 'General Care', status: 'STABLE', desc: 'Daily routine monitoring' }],
-        vitals: item.vitals || { heart: '72', glucose: '118', sleep: '7.5' },
+        vitals: item.vitals || { bp: null, glucose: null, sleep: null },
         nextTask: { time: '20:00', title: 'Evening Check-in', desc: 'Medicine and wellbeing review' },
         medications: (item.medications || []).map(m => ({
           id: m.id,
@@ -1347,6 +1349,9 @@ function renderView(){
   } else if(currentView === 'elder-profile'){
     crumb.innerHTML = `Elders / <b>${e.name}</b>`; title.textContent = 'Elder Profile';
     el.innerHTML = elderProfileHTML(e);
+  } else if(currentView === 'health-diary'){
+    crumb.innerHTML = `${e.name} / <b>Health Diary</b>`; title.textContent = 'Health Diary';
+    healthDiaryHTML(e).then(html => { el.innerHTML = html; });
   } else if(currentView === 'medication'){
     crumb.innerHTML = `Patients / ${e.name} / <b>Medication</b>`; title.textContent = 'Medication Schedule';
     el.innerHTML = medicationHTML(e);
@@ -1356,6 +1361,9 @@ function renderView(){
   } else if(currentView === 'analytics'){
     crumb.innerHTML = `${e.name} / <b>Analytics</b>`; title.textContent = 'Sentiment & Speech Insights';
     analyticsHTML(e).then(html => { el.innerHTML = html; });
+  } else if(currentView === 'weekly-reports'){
+    crumb.innerHTML = `${e.name} / <b>Weekly Reports</b>`; title.textContent = 'Weekly Sentiment PDF Reports';
+    weeklyReportsHTML(e).then(html => { el.innerHTML = html; });
   } else if(currentView === 'conversations'){
     crumb.innerHTML = `${e.name} / <b>Conversations</b>`; title.textContent = 'Chat Interactions History';
     conversationsHTML(e).then(html => { el.innerHTML = html; });
@@ -1401,8 +1409,10 @@ function dashboardHTML(e){
       <div class="card">
         <div class="section-title">Quick Actions</div>
         <div style="display:flex;flex-direction:column;gap:8px;margin-top:8px;">
+          <button class="btn btn-outline btn-block" onclick="goTo('health-diary')">${icon('heart',15)} View Health Diary</button>
           <button class="btn btn-outline btn-block" onclick="goTo('medication')">${icon('pill',15)} View Medication Schedule</button>
           <button class="btn btn-outline btn-block" onclick="goTo('analytics')">${icon('bar',15)} View Speech Sentiment Report</button>
+          <button class="btn btn-outline btn-block" onclick="goTo('weekly-reports')">${icon('calendar',15)} Download Weekly PDF Reports</button>
           <button class="btn btn-outline btn-block" onclick="goTo('conversations')">${icon('message',15)} View Companion Chat History</button>
         </div>
       </div>
@@ -1521,9 +1531,9 @@ function elderProfileHTML(e){
     </div>
 
     <div class="row" style="margin-top:18px;gap:16px;">
-      <div class="vital-card"><div class="vital-label">Heart Rate</div><div class="vital-num">${e.vitals.heart} <span>BPM</span></div><div class="vital-trend">Baseline stable</div></div>
-      <div class="vital-card" style="border-left-color:var(--red);"><div class="vital-label">Blood Glucose</div><div class="vital-num">${e.vitals.glucose} <span>mg/dL</span></div><div class="vital-trend">Fasting target</div></div>
-      <div class="vital-card navy"><div class="vital-label">Sleep Recorded</div><div class="vital-num">${e.vitals.sleep} <span>Hours</span></div><div class="vital-trend">Recovery period</div></div>
+      <div class="vital-card"><div class="vital-label">Blood Pressure</div><div class="vital-num">${e.vitals.bp ? `${e.vitals.bp} <span>mmHg</span>` : '<span>Unavailable</span>'}</div><div class="vital-trend">Latest diary record</div></div>
+      <div class="vital-card" style="border-left-color:var(--red);"><div class="vital-label">Blood Sugar</div><div class="vital-num">${e.vitals.glucose ? `${e.vitals.glucose} <span>mg/dL</span>` : '<span>Unavailable</span>'}</div><div class="vital-trend">Latest diary record</div></div>
+      <div class="vital-card navy"><div class="vital-label">Sleep Recorded</div><div class="vital-num">${e.vitals.sleep ? `${e.vitals.sleep} <span>Hours</span>` : '<span>Unavailable</span>'}</div><div class="vital-trend">Latest diary record</div></div>
     </div>
   `;
 }
@@ -1773,8 +1783,291 @@ async function analyticsHTML(e){
       <div style="font-size:11.5px;color:var(--ink-soft);margin-top:4px;">
         AI sentiment analysis is an assistive conversational monitoring tool, not a medical or psychiatric diagnostic instrument. Always consult licensed healthcare providers for clinical diagnosis.
       </div>
+      <div style="margin-top:12px;">
+        <button class="btn btn-sm btn-navy" onclick="goTo('weekly-reports')">${icon('calendar',14)} View & Download Weekly Sentiment PDF Reports</button>
+      </div>
     </div>
   `;
+}
+
+/* --- Health Diary View --- */
+function fmtVal(v, unit=''){
+  if(v === null || v === undefined || v === '') return '<span style="color:var(--ink-faint);">Unavailable</span>';
+  return `<b>${v}</b>${unit ? ' ' + unit : ''}`;
+}
+
+async function healthDiaryHTML(e){
+  let data = { today_summary: {}, entries: [] };
+  try {
+    const res = await apiFetch(`/api/caregiver/elders/${e.id}/health-diary?limit=60`);
+    if(res.ok) data = await res.json();
+  } catch(err){
+    console.error('Failed to load health diary:', err);
+  }
+
+  const today = data.today_summary || {};
+  const entries = data.entries || [];
+
+  const bpVal = (today.bp_systolic !== null && today.bp_systolic !== undefined && today.bp_diastolic !== null && today.bp_diastolic !== undefined)
+    ? `${today.bp_systolic}/${today.bp_diastolic} <span>mmHg</span>`
+    : '<span>Unavailable</span>';
+  const sugarVal = (today.blood_sugar !== null && today.blood_sugar !== undefined)
+    ? `${today.blood_sugar} <span>mg/dL${today.blood_sugar_context ? ' (' + today.blood_sugar_context + ')' : ''}</span>`
+    : '<span>Unavailable</span>';
+  const waterVal = (today.water_intake_glasses !== null && today.water_intake_glasses !== undefined)
+    ? `${today.water_intake_glasses} <span>glasses</span>`
+    : ((today.water_intake_ml !== null && today.water_intake_ml !== undefined) ? `${today.water_intake_ml} <span>ml</span>` : '<span>Unavailable</span>');
+  const sleepVal = (today.sleep_hours !== null && today.sleep_hours !== undefined)
+    ? `${today.sleep_hours} <span>hours${today.sleep_quality ? ' (' + today.sleep_quality + ')' : ''}</span>`
+    : (today.sleep_quality ? `<span>${today.sleep_quality}</span>` : '<span>Unavailable</span>');
+  const activityVal = (today.activity_steps !== null && today.activity_steps !== undefined)
+    ? `${today.activity_steps} <span>steps</span>`
+    : (today.activity_summary ? `<span style="font-size:14px;">${today.activity_summary}</span>` : '<span>Unavailable</span>');
+
+  const bpHistory = entries.filter(x => x.bp_systolic !== null && x.bp_systolic !== undefined && x.bp_diastolic !== null && x.bp_diastolic !== undefined);
+  const sugarHistory = entries.filter(x => x.blood_sugar !== null && x.blood_sugar !== undefined);
+  const waterSleepHistory = entries.filter(x => x.water_intake_glasses !== null || x.water_intake_ml !== null || x.sleep_hours !== null || x.sleep_quality);
+  const activityHistory = entries.filter(x => x.activity_steps !== null || x.activity_summary);
+
+  return `
+    <div style="display:flex;justify-content:space-between;align-items:flex-end;margin-bottom:20px;flex-wrap:wrap;gap:12px;">
+      <div>
+        <div class="page-title">Health Diary</div>
+        <div class="page-sub">${e.name} · Automatically collected from conversations & caregiver observations</div>
+      </div>
+      <div style="display:flex;gap:8px;">
+        <button class="btn btn-outline" onclick="goTo('health-diary')">${icon('activity',14)} Refresh</button>
+        <button class="btn btn-navy" onclick="openModal('diaryOverlay')">${icon('plus',14)} Add Observation</button>
+      </div>
+    </div>
+
+    <div class="section-title">Today's Health Summary (${today.date || todayKey})</div>
+    <div class="row" style="gap:14px;flex-wrap:wrap;margin-bottom:18px;">
+      <div class="vital-card"><div class="vital-label">Blood Pressure</div><div class="vital-num">${bpVal}</div></div>
+      <div class="vital-card" style="border-left-color:var(--red);"><div class="vital-label">Blood Sugar</div><div class="vital-num">${sugarVal}</div></div>
+      <div class="vital-card navy"><div class="vital-label">Water Intake</div><div class="vital-num">${waterVal}</div></div>
+      <div class="vital-card"><div class="vital-label">Sleep Duration</div><div class="vital-num">${sleepVal}</div></div>
+      <div class="vital-card navy"><div class="vital-label">Physical Activity</div><div class="vital-num">${activityVal}</div></div>
+    </div>
+
+    <div class="grid-2" style="margin-bottom:18px;">
+      <div class="card">
+        <div class="section-title">Today's Meals & Wellbeing Notes</div>
+        <div class="kv-label">Meals</div>
+        <div class="kv-val">${today.meal_info ? today.meal_info : '<span style="color:var(--ink-faint);">Unavailable</span>'}</div>
+        <div class="kv-label" style="margin-top:8px;">Activity Notes</div>
+        <div class="kv-val">${today.activity_summary ? today.activity_summary : '<span style="color:var(--ink-faint);">Unavailable</span>'}</div>
+        <div class="kv-label" style="margin-top:8px;">General Notes</div>
+        <div class="kv-val">${today.notes ? today.notes : '<span style="color:var(--ink-faint);">Unavailable</span>'}</div>
+      </div>
+
+      <div class="card">
+        <div class="section-title">Blood Pressure History</div>
+        ${bpHistory.length === 0 ? '<div style="color:var(--ink-faint);font-size:13px;">Unavailable — no blood pressure readings recorded yet.</div>' : `
+          <div class="stack" style="gap:8px;max-height:200px;overflow-y:auto;">
+            ${bpHistory.map(r => `
+              <div style="display:flex;justify-content:space-between;border-bottom:1px solid var(--border);padding-bottom:6px;font-size:13px;">
+                <span><b>${r.date}</b> <span style="color:var(--ink-faint);font-size:11.5px;">(${r.source || 'caregiver'})</span></span>
+                <span><b>${r.bp_systolic}/${r.bp_diastolic} mmHg</b></span>
+              </div>
+            `).join('')}
+          </div>
+        `}
+      </div>
+    </div>
+
+    <div class="grid-3" style="margin-bottom:18px;">
+      <div class="card">
+        <div class="section-title">Blood Sugar History</div>
+        ${sugarHistory.length === 0 ? '<div style="color:var(--ink-faint);font-size:13px;">Unavailable — no blood sugar readings recorded.</div>' : `
+          <div class="stack" style="gap:8px;max-height:200px;overflow-y:auto;">
+            ${sugarHistory.map(r => `
+              <div style="display:flex;justify-content:space-between;border-bottom:1px solid var(--border);padding-bottom:6px;font-size:13px;">
+                <span><b>${r.date}</b></span>
+                <span><b>${r.blood_sugar} mg/dL</b>${r.blood_sugar_context ? ` <span class="badge badge-gray">${r.blood_sugar_context}</span>` : ''}</span>
+              </div>
+            `).join('')}
+          </div>
+        `}
+      </div>
+
+      <div class="card">
+        <div class="section-title">Water Intake & Sleep Records</div>
+        ${waterSleepHistory.length === 0 ? '<div style="color:var(--ink-faint);font-size:13px;">Unavailable — no hydration or sleep records yet.</div>' : `
+          <div class="stack" style="gap:8px;max-height:200px;overflow-y:auto;">
+            ${waterSleepHistory.map(r => `
+              <div style="border-bottom:1px solid var(--border);padding-bottom:6px;font-size:12.5px;">
+                <div><b>${r.date}</b></div>
+                <div>Water: ${r.water_intake_glasses !== null && r.water_intake_glasses !== undefined ? `<b>${r.water_intake_glasses} glasses</b>` : (r.water_intake_ml ? `<b>${r.water_intake_ml} ml</b>` : '<span style="color:var(--ink-faint);">Unavailable</span>')} · Sleep: ${r.sleep_hours !== null && r.sleep_hours !== undefined ? `<b>${r.sleep_hours} hrs</b>` : '<span style="color:var(--ink-faint);">Unavailable</span>'}${r.sleep_quality ? ` (${r.sleep_quality})` : ''}</div>
+              </div>
+            `).join('')}
+          </div>
+        `}
+      </div>
+
+      <div class="card">
+        <div class="section-title">Physical Activity Records</div>
+        ${activityHistory.length === 0 ? '<div style="color:var(--ink-faint);font-size:13px;">Unavailable — no physical activity records yet.</div>' : `
+          <div class="stack" style="gap:8px;max-height:200px;overflow-y:auto;">
+            ${activityHistory.map(r => `
+              <div style="border-bottom:1px solid var(--border);padding-bottom:6px;font-size:12.5px;">
+                <div><b>${r.date}</b></div>
+                <div>Steps: ${r.activity_steps !== null && r.activity_steps !== undefined ? `<b>${r.activity_steps} steps</b>` : '<span style="color:var(--ink-faint);">Unavailable</span>'}${r.activity_summary ? ` · ${r.activity_summary}` : ''}</div>
+              </div>
+            `).join('')}
+          </div>
+        `}
+      </div>
+    </div>
+
+    <div class="card">
+      <div class="section-title">Historical Health Diary Entries (${entries.length})</div>
+      ${entries.length === 0 ? '<div style="color:var(--ink-faint);font-size:13px;">No health diary entries recorded yet. Entries will appear automatically as the elder chats.</div>' : `
+        <div style="overflow-x:auto;">
+          <table style="width:100%;border-collapse:collapse;font-size:12.5px;">
+            <thead>
+              <tr style="text-align:left;border-bottom:2px solid var(--border);color:var(--ink-soft);">
+                <th style="padding:8px;">Date</th>
+                <th style="padding:8px;">Source</th>
+                <th style="padding:8px;">BP (mmHg)</th>
+                <th style="padding:8px;">Sugar (mg/dL)</th>
+                <th style="padding:8px;">Water</th>
+                <th style="padding:8px;">Sleep</th>
+                <th style="padding:8px;">Activity</th>
+                <th style="padding:8px;">Meals & Notes</th>
+              </tr>
+            </thead>
+            <tbody>
+              ${entries.map(r => {
+                const bpStr = (r.bp_systolic !== null && r.bp_systolic !== undefined && r.bp_diastolic !== null && r.bp_diastolic !== undefined) ? `<b>${r.bp_systolic}/${r.bp_diastolic}</b>` : '<span style="color:var(--ink-faint);">Unavailable</span>';
+                const sgStr = (r.blood_sugar !== null && r.blood_sugar !== undefined) ? `<b>${r.blood_sugar}</b>${r.blood_sugar_context ? ' ('+r.blood_sugar_context+')' : ''}` : '<span style="color:var(--ink-faint);">Unavailable</span>';
+                const wtStr = (r.water_intake_glasses !== null && r.water_intake_glasses !== undefined) ? `<b>${r.water_intake_glasses} gl</b>` : (r.water_intake_ml ? `<b>${r.water_intake_ml} ml</b>` : '<span style="color:var(--ink-faint);">Unavailable</span>');
+                const slStr = (r.sleep_hours !== null && r.sleep_hours !== undefined) ? `<b>${r.sleep_hours} hrs</b>${r.sleep_quality ? ' ('+r.sleep_quality+')' : ''}` : (r.sleep_quality || '<span style="color:var(--ink-faint);">Unavailable</span>');
+                const acStr = (r.activity_steps !== null && r.activity_steps !== undefined) ? `<b>${r.activity_steps} steps</b>${r.activity_summary ? ' · '+r.activity_summary : ''}` : (r.activity_summary || '<span style="color:var(--ink-faint);">Unavailable</span>');
+                const mnStr = [r.meal_info ? `Meals: ${r.meal_info}` : null, r.notes ? `Notes: ${r.notes}` : null].filter(Boolean).join(' | ') || '<span style="color:var(--ink-faint);">Unavailable</span>';
+                return `
+                  <tr style="border-bottom:1px solid var(--border);">
+                    <td style="padding:8px;white-space:nowrap;"><b>${r.date}</b></td>
+                    <td style="padding:8px;"><span class="badge ${r.source === 'conversation' ? 'badge-teal' : 'badge-gray'}">${r.source || 'caregiver'}</span></td>
+                    <td style="padding:8px;">${bpStr}</td>
+                    <td style="padding:8px;">${sgStr}</td>
+                    <td style="padding:8px;">${wtStr}</td>
+                    <td style="padding:8px;">${slStr}</td>
+                    <td style="padding:8px;">${acStr}</td>
+                    <td style="padding:8px;">${mnStr}</td>
+                  </tr>
+                `;
+              }).join('')}
+            </tbody>
+          </table>
+        </div>
+      `}
+    </div>
+  `;
+}
+
+/* --- Weekly Sentiment PDF Reports View --- */
+async function weeklyReportsHTML(e){
+  let data = { reports: [] };
+  try {
+    const res = await apiFetch(`/api/caregiver/elders/${e.id}/weekly-reports?limit=24`);
+    if(res.ok) data = await res.json();
+  } catch(err){
+    console.error('Failed to load weekly reports:', err);
+  }
+  const reports = data.reports || [];
+
+  return `
+    <div style="display:flex;justify-content:space-between;align-items:flex-end;margin-bottom:20px;flex-wrap:wrap;gap:12px;">
+      <div>
+        <div class="page-title">Weekly Sentiment PDF Reports</div>
+        <div class="page-sub">${e.name} · Language-based conversational wellbeing summaries (non-diagnostic)</div>
+      </div>
+      <div style="display:flex;gap:8px;">
+        <button class="btn btn-outline" onclick="goTo('weekly-reports')">${icon('activity',14)} Refresh</button>
+        <button class="btn btn-navy" onclick="generateWeeklyReport('${e.id}')">${icon('plus',14)} Generate Last Completed Week</button>
+      </div>
+    </div>
+
+    ${reports.length === 0 ? `
+      <div class="card" style="text-align:center;padding:36px 20px;">
+        <div style="font-weight:700;font-size:15px;">No Weekly Sentiment Reports Generated Yet</div>
+        <p style="color:var(--ink-soft);font-size:13px;max-width:460px;margin:8px auto 16px;">
+          Reports are generated automatically each week for active elders. You can also generate the most recently completed week's report now.
+        </p>
+        <button class="btn btn-navy" onclick="generateWeeklyReport('${e.id}')">Generate Weekly PDF Report</button>
+      </div>
+    ` : `
+      <div class="stack" style="gap:14px;">
+        ${reports.map(r => `
+          <div class="card">
+            <div style="display:flex;justify-content:space-between;align-items:flex-start;gap:12px;flex-wrap:wrap;">
+              <div>
+                <div style="font-weight:800;font-size:15px;color:var(--navy-dark);">
+                  Reporting Period: ${r.week_start} to ${r.week_end} <span style="font-weight:500;font-size:12px;color:var(--ink-soft);">(${r.timezone})</span>
+                </div>
+                <div style="font-size:12px;color:var(--ink-soft);margin-top:4px;">
+                  Generated: ${new Date(r.generated_at).toLocaleString()} · Messages: <b>${r.total_messages}</b> · Sessions: <b>${r.total_sessions}</b> · Avg Confidence: <b>${r.average_confidence !== null && r.average_confidence !== undefined ? r.average_confidence : 'Unavailable'}</b>
+                </div>
+                <div style="display:flex;gap:6px;flex-wrap:wrap;margin-top:8px;">
+                  ${r.insufficient_data ? '<span class="badge badge-orange">Insufficient Data (&lt; 3 msgs)</span>' : `<span class="badge badge-teal">Dominant Sentiment: ${(r.dominant_sentiment || 'N/A').toUpperCase()}</span>`}
+                  ${r.dominant_emotion ? `<span class="badge badge-gray">Top Emotion: ${r.dominant_emotion.toUpperCase()}</span>` : ''}
+                </div>
+              </div>
+              <button class="btn btn-navy" onclick="downloadWeeklyReport('${e.id}', '${r.id}', 'weekly_sentiment_${e.id}_${r.week_start}_to_${r.week_end}.pdf')">
+                Download PDF
+              </button>
+            </div>
+          </div>
+        `).join('')}
+      </div>
+    `}
+
+    <div class="card" style="margin-top:18px;background:var(--surface);">
+      <div class="label-eyebrow" style="color:var(--ink-faint);">Language-Based Estimate Notice</div>
+      <div style="font-size:11.5px;color:var(--ink-soft);margin-top:4px;">
+        Weekly reports summarize automated language-based sentiment estimates from elder conversations and do not constitute a medical or psychological diagnosis.
+      </div>
+    </div>
+  `;
+}
+
+async function generateWeeklyReport(elderId){
+  try {
+    const res = await apiFetch(`/api/caregiver/elders/${elderId}/weekly-reports/generate`, { method: 'POST' });
+    const data = await res.json();
+    if(!res.ok){
+      alert(data.detail || 'Could not generate weekly report.');
+      return;
+    }
+    goTo('weekly-reports');
+  } catch(err){
+    alert('Error generating weekly report.');
+  }
+}
+
+async function downloadWeeklyReport(elderId, reportId, filename){
+  try {
+    const res = await apiFetch(`/api/caregiver/elders/${elderId}/weekly-reports/${reportId}/download`, {
+      headers: getAuthHeader(),
+    });
+    if(!res.ok){
+      const err = await res.json().catch(() => ({}));
+      alert(err.detail || 'Failed to download PDF report.');
+      return;
+    }
+    const blob = await res.blob();
+    const url = window.URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = filename || 'weekly_sentiment_report.pdf';
+    document.body.appendChild(a);
+    a.click();
+    a.remove();
+    window.URL.revokeObjectURL(url);
+  } catch(err){
+    alert('Error downloading weekly PDF report.');
+  }
 }
 
 /* --- Conversations View --- */

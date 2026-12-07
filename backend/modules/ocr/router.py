@@ -245,7 +245,7 @@ def detect_unprescribed_medicine_in_query(
 
     # Explicit medication keywords indicating a medicine-related inquiry
     has_med_keywords = any(kw in ql for kw in [
-        "മരുന്ന്", "മരുന്നുകൾ", "ഗുളിക", "ഗുളികകൾ", "medicine", "medicines",
+        "മരുന്ന്", "മരുന്ന", "മരുന്നുകൾ", "ഗുളിക", "ഗുളികകൾ", "medicine", "medicines",
         "tablet", "tablets", "capsule", "syrup", "കുറിപ്പടി", "prescription",
         "ഡോസ് എത്ര", "എത്ര ഡോസ്", "prescribed dose", "dosage"
     ])
@@ -313,7 +313,11 @@ def detect_unprescribed_medicine_in_query(
         for cand in pattern_matches:
             cand = cand.strip()
             # Ignore demonstratives, pronouns, or generic qualifiers
-            if cand in ["ഈ", "ഈ മരുന്ന്", "ഒരു", "മറ്റൊരു", "എന്റെ", "നിങ്ങളുടെ", "നല്ല", "ഏത്", "this", "that"]:
+            if cand in [
+                "ഈ", "ഈ മരുന്ന്", "ഒരു", "മറ്റൊരു", "എന്റെ", "നിങ്ങളുടെ", "നല്ല", "ഏത്",
+                "എന്തൊക്കെ", "ഏതൊക്കെ", "ഏതെല്ലാം", "കഴിക്കുന്ന", "കഴിക്കേണ്ട", "കഴിക്കാനുള്ള",
+                "this", "that", "which", "what",
+            ]:
                 continue
             if not any(match_medicine_query(cand, p.get("name", "")) for p in prescribed_records):
                 return cand
@@ -721,11 +725,13 @@ def detect_medicine_intent(question: Optional[str]) -> str:
         "ഒപ്പം കഴിക്കാമോ", "ഒപ്പം കഴിച്ചാൽ", "ചേർത്ത് കഴിക്കാമോ", "ചേർത്ത് കഴിച്ചാൽ",
         "കൂടി കഴിക്കാമോ", "കൂടി കഴിച്ചാൽ",
         "മറ്റൊരു മരുന്ന്", "രണ്ട് മരുന്ന്", "രണ്ടും കൂടി കഴിക്കാമോ", "ഇടകലർത്തി", "ഇടപെടൽ",
+        "മരുന്നുകൾ തമ്മിൽ", "മരുന്നുകളും തമ്മിൽ", "ഗുളികകൾ തമ്മിൽ",
+        "കോൺഫ്ലക്റ്റ്", "കോൺഫ്ലിക്റ്റ്", "ഇന്ററാക്ഷൻ",
         "പുതിയ മരുന്ന് കഴിക്കാമോ", "പുതിയ ഗുളിക കഴിക്കാമോ",
-        "drug interaction", "combine with other", "take together with other",
-        "interactions between", "together with my other", "interact with",
-        "interaction with", "interactions with", "combine with my",
-        "take with my medicine", "take with my medicines",
+        "drug interaction", "drug conflict", "conflict between", "combine with other",
+        "take together with other", "interactions between", "interact with each other",
+        "together with my other", "interact with", "interaction with", "interactions with",
+        "combine with my", "take with my medicine", "take with my medicines",
         "take with my medication", "take with my medications",
         "take with my tablet", "take with my tablets",
         "along with my medicine", "along with my medicines",
@@ -751,20 +757,25 @@ def detect_medicine_intent(question: Optional[str]) -> str:
         any(w in q_lower for w in ["കൂടെ", "ഒപ്പം", "കൂടി"])
         and not any(f in q_lower for f in ["ഭക്ഷണത്തോടൊപ്പം", "ഭക്ഷണത്തിന്റെ കൂടെ", "വെള്ളത്തോടൊപ്പം", "വെള്ളത്തിന്റെ കൂടെ"])
         and (
-            any(w in q_lower for w in ["മരുന്ന്", "മരുന്നുകൾ", "മരുന്നുകളുടെ", "ഗുളിക", "ഗുളികകൾ"])
+            any(w in q_lower for w in ["മരുന്ന", "ഗുളിക"])
             or any(alias in q_lower for aliases in ACTUAL_MEDICINE_NAMES.values() for alias in aliases)
         )
+    )
+    has_pair_conflict_q = (
+        any(w in q_lower for w in ["തമ്മിൽ", "കോൺഫ്ലക്റ്റ്", "കോൺഫ്ലിക്റ്റ്", "conflict", "ഇന്ററാക്ഷൻ", "interaction", "clash"])
+        and any(w in q_lower for w in ["മരുന്ന", "ഗുളിക", "medicine", "medicines", "medication", "medications", "tablet", "tablets", "drug", "pill"])
     )
     if (
         re.search(r"\b(?:can|could|may|should)\s+i\s+(?:take|start|use|add|combine)\b.*\b(?:with|along with|together)\b", q_lower)
         or re.search(r"\b(?:is|are)\s+.+\s+safe\s+(?:with|to\s+take\s+with|along\s+with)\b", q_lower)
         or re.search(r"\b(?:does|will|would|could|can)\s+.+\s+(?:interact|clash)\b", q_lower)
         or re.search(r"\b(?:safe\s+to\s+take|take\s+(?:this|a)\s+new\s+(?:medicine|tablet|drug|pill))\b", q_lower)
+        or has_pair_conflict_q
         or (has_mal_intake_q and has_mal_co_admin)
         or (
             any(w in q_lower for w in ["കുഴപ്പമുണ്ടോ", "പ്രശ്നമുണ്ടോ", "സുരക്ഷിതമാണോ"])
             and (
-                any(w in q_lower for w in ["കൂടെ", "ഒപ്പം", "ഒരുമിച്ച്", "ചേർത്ത്", "കൂടി", "മരുന്ന്", "ഗുളിക"])
+                any(w in q_lower for w in ["കൂടെ", "ഒപ്പം", "ഒരുമിച്ച്", "ചേർത്ത്", "കൂടി", "തമ്മിൽ", "മരുന്ന", "ഗുളിക"])
                 or any(alias in q_lower for aliases in ACTUAL_MEDICINE_NAMES.values() for alias in aliases)
             )
         )
@@ -810,39 +821,176 @@ def detect_medicine_intent(question: Optional[str]) -> str:
 
     # 6. List of medicines / Schedules
     if any(k in q_lower for k in [
-        "എന്തൊക്കെ മരുന്ന്", "എന്തൊക്കെ മരുന്നുകൾ", "ഏതൊക്കെ മരുന്ന്", "മരുന്നുകൾ ഏതെല്ലാം",
-        "എന്റെ മരുന്നുകൾ", "എനിക്ക് എന്തൊക്കെ മരുന്നുകൾ", "കുറിപ്പടിയിലെ മരുന്നുകൾ",
-        "what medicines", "my medicines", "which medicines", "list of medicines", "list of my medicines"
+        "എന്തൊക്കെ മരുന്ന്", "എന്തൊക്കെ മരുന്നുകൾ", "എന്തൊക്കെ മരുന്നാണ്", "എന്തൊക്കെ മരുന്നുകളാണ്",
+        "ഏതൊക്കെ മരുന്ന്", "ഏതൊക്കെ മരുന്നാണ്", "ഏതൊക്കെ മരുന്നുകൾ", "ഏതൊക്കെ മരുന്നുകളാണ്",
+        "എന്തൊക്കെ ഗുളിക", "എന്തൊക്കെ ഗുളികയാണ്", "ഏതൊക്കെ ഗുളിക", "ഏതൊക്കെ ഗുളികയാണ്",
+        "മരുന്നുകൾ ഏതെല്ലാം", "മരുന്നുകൾ ഏതൊക്കെയാണ്", "ഗുളികകൾ ഏതൊക്കെയാണ്",
+        "എന്റെ മരുന്നുകൾ", "എന്റെ മരുന്ന", "എനിക്ക് എന്തൊക്കെ മരുന്ന", "കുറിപ്പടിയിലെ മരുന്ന",
+        "കഴിക്കേണ്ട മരുന്ന", "കഴിക്കാനുള്ള മരുന്ന", "കഴിക്കുന്ന മരുന്ന",
+        "what medicines", "what medications", "my medicines", "my medications",
+        "which medicines", "list of medicines", "list of my medicines",
     ]):
         return "INTENT_LIST"
 
-    # 7. Medication Reminder Acknowledgement: Taken
+    # 7. Medication Reminder Acknowledgement: Not Taken (checked BEFORE Taken to avoid negative substring collisions)
     if any(k in q_lower for k in [
-        "അതെ, കഴിച്ചു", "അതെ കഴിച്ചു", "മരുന്ന് കഴിച്ചു", "ഗുളിക കഴിച്ചു",
-        "കഴിച്ചിട്ടുണ്ട്", "എടുത്തിട്ടുണ്ട്", "കഴിച്ചു", "കഴിച്ചുവല്ലോ",
-        "took the medicine", "took medicine", "i took it", "already taken", "taken", "yes took"
-    ]):
-        return "INTENT_ACKNOWLEDGE_TAKEN"
-
-    # 8. Medication Reminder Acknowledgement: Not Taken
-    if any(k in q_lower for k in [
-        "കഴിച്ചില്ല", "ഇല്ല കഴിച്ചില്ല", "മരുന്ന് കഴിച്ചില്ല", "ഗുളിക കഴിച്ചില്ല",
-        "കഴിക്കാൻ പറ്റിയില്ല", "മറന്നുപോയി", "കഴിച്ചിട്ടില്ല",
-        "did not take", "didn't take", "not taken", "haven't taken", "not yet"
-    ]):
+        "ഇതുവരെ കഴിച്ചിട്ടില്ല", "ഇതുവരെ കഴിച്ചില്ല", "ഇല്ല, കഴിച്ചിട്ടില്ല", "ഇല്ല കഴിച്ചിട്ടില്ല",
+        "ഇല്ല, കഴിച്ചില്ല", "ഇല്ല കഴിച്ചില്ല", "മരുന്ന് കഴിച്ചിട്ടില്ല", "മരുന്ന് കഴിച്ചില്ല",
+        "ഗുളിക കഴിച്ചിട്ടില്ല", "ഗുളിക കഴിച്ചില്ല", "കഴിച്ചിട്ടില്ല", "കഴിച്ചില്ല",
+        "കഴിക്കാൻ പറ്റിയില്ല", "കഴിക്കാൻ കഴിഞ്ഞില്ല", "കഴിക്കാൻ സാധിച്ചില്ല",
+        "എടുത്തിട്ടില്ല", "എടുത്തില്ല", "മറന്നുപോയി", "മറന്നു", "കഴിക്കില്ല",
+        "did not take", "didn't take", "not taken", "haven't taken", "have not taken", "not yet"
+    ]) or re.fullmatch(r"\s*(?:ഇല്ല|വേണ്ട|പറ്റിയില്ല|no|nope)\s*[.!]?\s*", q_lower):
         return "INTENT_ACKNOWLEDGE_NOT_TAKEN"
 
-    # 9. Medication Reminder Acknowledgement: Postpone / Snooze
+    # 8. Medication Reminder Acknowledgement: Postpone / Snooze / Remind Later
     if any(k in q_lower for k in [
+        "പിന്നീട് ഓർമ്മിപ്പിക്കണം", "പിന്നീട് ഓർമ്മിപ്പിക്കൂ", "പിന്നീട് ഓർമ്മിപ്പിക്കുക",
+        "പിന്നെ ഓർമ്മിപ്പിക്കണം", "പിന്നെ ഓർമ്മിപ്പിക്കൂ", "പിന്നെ ഓർമ്മിപ്പിക്കുക",
+        "കുറച്ചു കഴിഞ്ഞ് ഓർമ്മിപ്പിക്കണം", "കുറച്ചു കഴിഞ്ഞ് ഓർമ്മിപ്പിക്കൂ",
+        "കുറച്ച് കഴിഞ്ഞ് ഓർമ്മിപ്പിക്കണം", "കുറച്ച് കഴിഞ്ഞ് ഓർമ്മിപ്പിക്കൂ",
+        "മിനിറ്റ് കഴിഞ്ഞ് ഓർമ്മിപ്പിക്ക", "മണിക്കൂർ കഴിഞ്ഞ് ഓർമ്മിപ്പിക്ക",
+        "അരമണിക്കൂർ കഴിഞ്ഞ്", "അര മണിക്കൂർ കഴിഞ്ഞ്",
         "പിന്നീട് കഴിക്കാം", "പിന്നെ കഴിക്കാം", "അൽപം കഴിഞ്ഞ്", "അല്പം കഴിഞ്ഞ്",
-        "കുറച്ച് കഴിഞ്ഞ്", "പിന്നീട് ഓർമ്മിപ്പിക്കുക", "പിന്നീട്", "പിന്നെ ഓർമ്മിപ്പിക്കുക",
-        "take later", "will take later", "remind later", "snooze", "postpone"
-    ]):
+        "കുറച്ച് കഴിഞ്ഞ്", "കുറച്ചു കഴിഞ്ഞ്", "ഇപ്പോൾ വേണ്ട", "ഇപ്പൊ വേണ്ട",
+        "പിന്നീട്", "പിന്നെ", "ഓർമ്മിപ്പിക്കണം", "ഓർമ്മിപ്പിക്കൂ",
+        "remind later", "remind me later", "take later", "will take later", "snooze", "postpone"
+    ]) or re.search(r"\b(?:remind|later|snooze)\b.*\b(?:minute|minutes|min|hour|hr)\b", q_lower):
         return "INTENT_ACKNOWLEDGE_POSTPONE"
 
-    return "INTENT_GENERAL" 
+    # 9. Medication Reminder Acknowledgement: Taken
+    has_neg_or_postpone_guard = any(g in q_lower for g in [
+        "കഴിച്ചില്ല", "കഴിച്ചിട്ടില്ല", "ഇല്ല", "വേണ്ട", "മറന്നു", "എടുത്തില്ല", "എടുത്തിട്ടില്ല",
+        "പറ്റിയില്ല", "കഴിഞ്ഞില്ല", "പിന്നീട്", "പിന്നെ", "ഓർമ്മിപ്പിക്ക", "കഴിക്കാം", "കഴിച്ചോ",
+        "not ", "didn't", "haven't", "later", "snooze", "?"
+    ])
+    if not has_neg_or_postpone_guard and any(k in q_lower for k in [
+        "അതെ, മരുന്ന് കഴിച്ചു", "അതെ മരുന്ന് കഴിച്ചു", "അതെ, കഴിച്ചു", "അതെ കഴിച്ചു",
+        "ഞാൻ കഴിച്ചുകഴിഞ്ഞു", "ഞാൻ കഴിച്ചു കഴിഞ്ഞു", "ഞാൻ മരുന്ന് കഴിച്ചു",
+        "മരുന്ന് കഴിച്ചു", "ഗുളിക കഴിച്ചു", "കഴിച്ചുകഴിഞ്ഞു", "കഴിച്ചു കഴിഞ്ഞു",
+        "കഴിച്ചിട്ടുണ്ട്", "കഴിച്ചൂട്ടോ", "കഴിച്ചു", "കഴിച്ച്",
+        "എടുത്തിട്ടുണ്ട്", "എടുത്തു", "വിഴുങ്ങി", "ഉവ്വ്",
+        "took the medicine", "took medicine", "i took it", "already taken", "taken", "yes took",
+        "marunnu kazhichu", "kazhichu"
+    ]) or (not has_neg_or_postpone_guard and re.fullmatch(r"\s*(?:അതെ|യെസ്|yes|yeah)\s*[.!]?\s*", q_lower)):
+        return "INTENT_ACKNOWLEDGE_TAKEN"
 
     return "INTENT_GENERAL"
+
+
+def extract_snooze_minutes(text: Optional[str], default_minutes: int = 10) -> int:
+    """
+    Extracts requested snooze duration in minutes from Malayalam/English speech.
+    Falls back to `default_minutes` when duration is unspecified or unreliable.
+    """
+    if not text or not text.strip():
+        return default_minutes
+
+    lower = text.lower().strip()
+
+    # 1. Explicit numeric hours
+    hr_digit = re.search(r"(\d+)\s*(?:മണിക്കൂർ|മണിക്കൂറ|hours?|hrs?)(?=\s|$|[.,!?]|[^\w\u0d00-\u0d7f])", lower)
+    if hr_digit:
+        val = int(hr_digit.group(1)) * 60
+        if 1 <= val <= 180:
+            return val
+
+    # 2. Explicit numeric minutes
+    min_digit = re.search(r"(\d+)\s*(?:മിനിറ്റ്|മിനിട്ട്|മിനുട്ട്|minutes?|mins?|min)(?=\s|$|[.,!?]|[^\w\u0d00-\u0d7f])", lower)
+    if min_digit:
+        val = int(min_digit.group(1))
+        if 1 <= val <= 180:
+            return val
+
+    # 3. Malayalam & English number phrases
+    word_map = [
+        ("അരമണിക്കൂർ", 30),
+        ("അര മണിക്കൂർ", 30),
+        ("half an hour", 30),
+        ("ഒരു മണിക്കൂർ", 60),
+        ("one hour", 60),
+        ("രണ്ട് മണിക്കൂർ", 120),
+        ("രണ്ടു മണിക്കൂർ", 120),
+        ("നാൽപ്പത്തഞ്ച്", 45),
+        ("നാല്പത്തഞ്ച്", 45),
+        ("മുപ്പത്", 30),
+        ("മുപ്പതു", 30),
+        ("ഇരുപത്തഞ്ച്", 25),
+        ("ഇരുപത്", 20),
+        ("ഇരുപതു", 20),
+        ("പതിനഞ്ച്", 15),
+        ("പതിനഞ്ചു", 15),
+        ("പത്ത്", 10),
+        ("പത്തു", 10),
+        ("അഞ്ച്", 5),
+        ("അഞ്ചു", 5),
+        ("thirty", 30),
+        ("twenty", 20),
+        ("fifteen", 15),
+        ("ten", 10),
+        ("five", 5),
+    ]
+    for phrase, mins in word_map:
+        if phrase in lower:
+            return mins
+
+    return default_minutes
+
+
+def disambiguate_medication_response_with_llm(
+    user_msg: str,
+    llm_client: Any,
+    model_name: str,
+    reminder_context: Optional[str] = None,
+) -> Tuple[str, Optional[int]]:
+    """
+    Reuses the existing Gemini LLM client ONLY when rule-based intent detection
+    cannot classify an ambiguous natural-language response to a pending reminder.
+    Returns: (label, snooze_minutes) where label is one of:
+    'TAKEN', 'NOT_TAKEN', 'REMIND_LATER', 'AMBIGUOUS', 'UNRELATED'.
+    Never defaults to 'TAKEN'.
+    """
+    if not llm_client or not user_msg or not user_msg.strip():
+        return "AMBIGUOUS", None
+
+    prompt = (
+        "Classify the elderly user's Malayalam/English reply to a medication reminder.\n"
+        f"Reminder asked: {reminder_context or 'മരുന്ന് കഴിക്കാനുള്ള സമയമായി. കഴിച്ചോ?'}\n"
+        f"User reply: {user_msg.strip()}\n\n"
+        "Return ONLY valid JSON with keys 'intent' and 'snooze_minutes'.\n"
+        "Allowed 'intent' values:\n"
+        "- 'TAKEN': user clearly confirms they already took the medication.\n"
+        "- 'NOT_TAKEN': user says they have not taken it or cannot take it.\n"
+        "- 'REMIND_LATER': user asks to be reminded later / snooze.\n"
+        "- 'UNRELATED': ordinary conversation (e.g., food/meals, weather, general chat) NOT about medication.\n"
+        "- 'AMBIGUOUS': unclear, garbled STT, or uncertain response.\n"
+        "Set 'snooze_minutes' to an integer (1-180) only if REMIND_LATER with a clear duration, else null."
+    )
+    try:
+        import json as _json
+        res = llm_client.models.generate_content(
+            model=model_name,
+            contents=[prompt],
+        )
+        raw = (getattr(res, "text", "") or "").strip()
+        m = re.search(r"\{.*\}", raw, re.DOTALL)
+        if not m:
+            return "AMBIGUOUS", None
+        parsed = _json.loads(m.group(0))
+        intent = str(parsed.get("intent", "AMBIGUOUS")).strip().upper()
+        if intent not in ("TAKEN", "NOT_TAKEN", "REMIND_LATER", "AMBIGUOUS", "UNRELATED"):
+            intent = "AMBIGUOUS"
+        mins = parsed.get("snooze_minutes")
+        if mins is not None:
+            try:
+                mins_int = int(mins)
+                mins = mins_int if 1 <= mins_int <= 180 else None
+            except Exception:
+                mins = None
+        return intent, mins
+    except Exception as exc:
+        logger.warning("LLM medication disambiguation fallback: %s", exc)
+        return "AMBIGUOUS", None
 
 
 # =====================================================================

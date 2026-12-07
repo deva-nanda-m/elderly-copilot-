@@ -150,10 +150,10 @@ def build_fallback_malayalam_reminder(
             m_dose = m.get("dosage") or ""
             med_parts.append(f"{m_name} ({m_dose})" if m_dose else m_name)
         joined_meds = ", ".join(med_parts)
-        return f"{elder_salutation}, ഇപ്പോൾ നിങ്ങളുടെ മരുന്നുകൾ കഴിക്കേണ്ട സമയമായി: {joined_meds}. മരുന്നുകൾ കൃത്യസമയത്ത് കഴിക്കാൻ മറക്കരുതേ."
+        return f"{elder_salutation}, ഇപ്പോൾ നിങ്ങളുടെ മരുന്നുകൾ കഴിക്കേണ്ട സമയമായി: {joined_meds}. മരുന്നുകൾ കഴിച്ചോ?"
     else:
         dose_part = f" {dosage}" if dosage else ""
-        return f"{elder_salutation}, ഇപ്പോൾ നിങ്ങളുടെ {medicine_name}{dose_part} കഴിക്കേണ്ട സമയമായി. മരുന്ന് കഴിക്കാൻ മറക്കരുതേ കേട്ടോ."
+        return f"{elder_salutation}, ഇപ്പോൾ നിങ്ങളുടെ {medicine_name}{dose_part} കഴിക്കേണ്ട സമയമായി. മരുന്ന് കഴിച്ചോ?"
 
 
 def generate_malayalam_reminder_text(
@@ -199,6 +199,7 @@ def generate_malayalam_reminder_text(
                 "- Sound like a caring companion rather than a formal notification.\n"
                 "- Preserve the exact medicine names and dosages listed above.\n"
                 "- Clearly mention each medicine without confusing them.\n"
+                "- End by gently asking in Malayalam whether they have taken the medicines (e.g., 'കഴിച്ചോ?').\n"
                 "- Do not add medical advice.\n"
                 "- Do not change or infer dosage.\n"
                 "- Do not suggest taking an extra dose.\n"
@@ -218,6 +219,7 @@ def generate_malayalam_reminder_text(
                 f"- Address the elderly user politely and warmly as '{elder_salutation}'.\n"
                 "- Sound like a caring companion rather than a formal notification.\n"
                 "- Preserve the exact medicine name and dosage.\n"
+                "- End by gently asking in Malayalam whether they have taken the medicine (e.g., 'കഴിച്ചോ?').\n"
                 "- Do not add medical advice.\n"
                 "- Do not change or infer dosage.\n"
                 "- Do not suggest taking an extra dose.\n"
@@ -226,18 +228,30 @@ def generate_malayalam_reminder_text(
             )
 
         import concurrent.futures
+        cfg_kwargs: Dict[str, Any] = {"temperature": 0.3, "max_output_tokens": 250}
+        if types is not None and hasattr(types, "ThinkingConfig"):
+            try:
+                cfg_kwargs["thinking_config"] = types.ThinkingConfig(thinking_budget=0)
+            except Exception:
+                pass
         with concurrent.futures.ThreadPoolExecutor(max_workers=1) as executor:
             future = executor.submit(
                 client.models.generate_content,
                 model=model_name,
                 contents=[prompt],
-                config=types.GenerateContentConfig(temperature=0.3, max_output_tokens=150)
+                config=types.GenerateContentConfig(**cfg_kwargs)
             )
             response = future.result(timeout=2.0)
         if response and response.text and response.text.strip():
             cleaned = response.text.strip().replace('"', '').replace("'", "")
-            _reminder_message_cache[cache_key] = cleaned
-            return cleaned
+            expected_names = (
+                [str(m.get("name") or m.get("medicine_name") or "").strip() for m in medicines]
+                if medicines and len(medicines) > 1
+                else [str(medicine_name or "").strip()]
+            )
+            if all((not nm or nm.lower() in cleaned.lower()) for nm in expected_names):
+                _reminder_message_cache[cache_key] = cleaned
+                return cleaned
     except Exception as ex:
         logger.warning(f"Gemini reminder generation fallback: {ex}")
 
@@ -462,6 +476,8 @@ def create_reminder_instance(
         reminder_message=message,
         delivery_status=payload.delivery_status or "pending",
         adherence_status="not_acknowledged",
+        scheduled_time=payload.scheduled_time,
+        parent_reminder_id=payload.parent_reminder_id,
         created_at=now_iso,
         updated_at=now_iso,
     )
@@ -497,26 +513,32 @@ def acknowledge_reminder(
     _verify_user_access(existing.user_id, caller_id)
 
     status_val = payload.adherence_status.lower().strip()
-    if status_val not in ("taken", "not_taken", "postponed", "snoozed", "skipped"):
+    if status_val not in ("taken", "not_taken", "postponed", "remind_later", "snoozed", "skipped"):
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
-            detail=f"Invalid adherence status '{payload.adherence_status}'. Must be 'taken', 'not_taken', or 'postponed'.",
+            detail=f"Invalid adherence status '{payload.adherence_status}'. Must be 'taken', 'not_taken', 'postponed', or 'remind_later'.",
         )
-    # Normalize 'snoozed' -> 'postponed', 'skipped' -> 'not_taken'
-    normalized_status = "taken" if status_val == "taken" else ("postponed" if status_val in ("postponed", "snoozed") else "not_taken")
+    # Normalize 'snoozed' / 'remind_later' -> 'postponed', 'skipped' -> 'not_taken'
+    normalized_status = (
+        "taken"
+        if status_val == "taken"
+        else ("postponed" if status_val in ("postponed", "snoozed", "remind_later") else "not_taken")
+    )
 
     updated = db.acknowledge_reminder_history(
         reminder_id=reminder_id,
         adherence_status=normalized_status,
         ack_at=payload.acknowledged_at,
         notes=payload.notes,
+        snooze_minutes=payload.snooze_minutes,
     )
 
     # Friendly conversational feedback
     if normalized_status == "taken":
         speech = "മിടുക്കൻ! മരുന്ന് കഴിച്ച വിവരം ഞാൻ കുറിച്ചു വെച്ചിട്ടുണ്ട്."
     elif normalized_status == "postponed":
-        speech = "ശരി, ഞാൻ അൽപം കഴിഞ്ഞ് വീണ്ടും ഓർമ്മിപ്പിക്കാം."
+        mins = payload.snooze_minutes or (updated.snooze_minutes if updated and updated.snooze_minutes else 10)
+        speech = f"ശരി, ഞാൻ {mins} മിനിറ്റ് കഴിഞ്ഞ് വീണ്ടും ഓർമ്മിപ്പിക്കാം."
     else:
         speech = "ശരി, ഞാൻ ഇത് കുറിച്ചു വെച്ചിട്ടുണ്ട്. സമയം കിട്ടുമ്പോൾ കഴിക്കാൻ മറക്കരുതേ. എന്തെങ്കിലും അസ്വസ്ഥതകൾ ഉണ്ടെങ്കിൽ ഉടൻ പറയണേ."
 

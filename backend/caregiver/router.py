@@ -7,6 +7,7 @@ Provides authenticated endpoints for:
 - Caregiver AI Copilot for clinical observations and schedule insights
 """
 
+import json
 import os
 import sys
 from pathlib import Path
@@ -14,6 +15,7 @@ import secrets
 from datetime import datetime, timezone
 from typing import Dict, List, Any, Optional
 from fastapi import APIRouter, Depends, HTTPException, status, Query
+from fastapi.responses import FileResponse
 
 backend_dir = str(Path(__file__).resolve().parent.parent)
 project_root = str(Path(__file__).resolve().parent.parent.parent)
@@ -47,7 +49,18 @@ try:
         HealthDiaryEntry,
     )
     from backend.database.mongodb import get_central_db
-    from backend.sentiment.database import get_daily_summary, get_historical_trends
+    from backend.sentiment.database import (
+        get_daily_summary,
+        get_historical_trends,
+        list_weekly_reports_for_elder,
+        get_weekly_report_by_id,
+    )
+    from backend.sentiment.weekly_reports import (
+        generate_weekly_sentiment_report,
+        get_completed_week_bounds,
+        get_week_bounds_for_date,
+        REPORT_TZ,
+    )
 except (ImportError, ModuleNotFoundError):
     from auth.security import (
         hash_password,
@@ -74,7 +87,18 @@ except (ImportError, ModuleNotFoundError):
         HealthDiaryEntry,
     )
     from backend.database.mongodb import get_central_db
-    from sentiment.database import get_daily_summary, get_historical_trends
+    from sentiment.database import (
+        get_daily_summary,
+        get_historical_trends,
+        list_weekly_reports_for_elder,
+        get_weekly_report_by_id,
+    )
+    from sentiment.weekly_reports import (
+        generate_weekly_sentiment_report,
+        get_completed_week_bounds,
+        get_week_bounds_for_date,
+        REPORT_TZ,
+    )
 
 router = APIRouter(prefix="/api/caregiver", tags=["Caregiver Dashboard"])
 
@@ -223,10 +247,14 @@ def get_authorized_elders(caregiver_id: str = Depends(get_current_caregiver_id))
         meds = db.get_medicines(e.elder_id)
         reminders = db.get_reminders(e.elder_id)
         logs = db.get_medication_logs(e.elder_id, limit=10)
+        diary_entries = db.get_health_diary(e.elder_id, limit=15)
+        latest_bp = next((d for d in diary_entries if d.bp_systolic is not None and d.bp_diastolic is not None), None)
+        latest_sugar = next((d for d in diary_entries if d.blood_sugar is not None), None)
+        latest_sleep = next((d for d in diary_entries if d.sleep_hours is not None), None)
         e_dict["vitals"] = {
-            "heart": "72",
-            "glucose": "118",
-            "sleep": "7.5",
+            "bp": f"{latest_bp.bp_systolic}/{latest_bp.bp_diastolic}" if latest_bp else None,
+            "glucose": f"{latest_sugar.blood_sugar:g}" if latest_sugar else None,
+            "sleep": f"{latest_sleep.sleep_hours:g}" if latest_sleep else None,
         }
         e_dict["medications"] = [m.model_dump() for m in meds]
         e_dict["reminders"] = reminders
@@ -577,18 +605,26 @@ def delete_reminder_endpoint(
 
 @router.get(
     "/elders/{elder_id}/health-diary",
-    summary="Get health diary logs (BP, sugar, pulse, sleep, notes)",
+    summary="Get health diary logs (BP, sugar, water, sleep, activity, meals, notes)",
 )
 def list_health_diary(
     elder_id: str,
     limit: int = Query(50, ge=1, le=200),
     caregiver_id: str = Depends(get_current_caregiver_id),
 ):
-    """Retrieves recorded health diary entries."""
+    """Retrieves recorded health diary entries and today's structured summary."""
     db = get_central_db()
     _verify_elder_access(db, caregiver_id, elder_id)
+    today_local_str = datetime.now(REPORT_TZ).date().isoformat()
     entries = db.get_health_diary(elder_id, limit=limit)
-    return {"elder_id": elder_id, "entries": [e.model_dump() for e in entries], "count": len(entries)}
+    today_summary = db.summarize_daily_health_diary(elder_id, today_local_str)
+    return {
+        "elder_id": elder_id,
+        "today_date": today_local_str,
+        "today_summary": today_summary,
+        "entries": [e.model_dump() for e in entries],
+        "count": len(entries),
+    }
 
 
 @router.post(
@@ -612,8 +648,20 @@ def add_health_diary(
         mood_rating=payload.mood_rating,
         sleep_quality=payload.sleep_quality,
         pain_level=payload.pain_level,
+        bp_systolic=payload.bp_systolic,
+        bp_diastolic=payload.bp_diastolic,
+        blood_sugar=payload.blood_sugar,
+        blood_sugar_context=payload.blood_sugar_context,
+        water_intake_glasses=payload.water_intake_glasses,
+        water_intake_ml=payload.water_intake_ml,
+        sleep_hours=payload.sleep_hours,
+        activity_steps=payload.activity_steps,
+        activity_summary=payload.activity_summary,
+        meal_info=payload.meal_info,
         notes=payload.notes,
+        source="caregiver",
         recorded_at=now_iso,
+        updated_at=now_iso,
     )
     db.save_health_diary(entry)
     return {"ok": True, "message": "Health diary entry recorded.", "entry": entry.model_dump()}
@@ -698,6 +746,130 @@ def get_elder_analytics(
         "historical_trends": trends,
         "disclaimer": "AI sentiment analysis is an assistive conversational tool, not a clinical diagnostic instrument.",
     }
+
+
+def _format_weekly_report_public(row: Dict[str, Any]) -> Dict[str, Any]:
+    summary_data = {}
+    if row.get("summary_json"):
+        try:
+            summary_data = json.loads(row["summary_json"])
+        except Exception:
+            summary_data = {}
+    return {
+        "id": row["id"],
+        "elder_id": row["elder_id"],
+        "week_start": row["week_start"],
+        "week_end": row["week_end"],
+        "timezone": row.get("timezone", "Asia/Kolkata"),
+        "generated_at": row["generated_at"],
+        "total_messages": row["total_messages"],
+        "total_sessions": row["total_sessions"],
+        "insufficient_data": bool(row.get("insufficient_data", False)),
+        "average_confidence": row.get("average_confidence"),
+        "dominant_sentiment": row.get("dominant_sentiment"),
+        "dominant_emotion": row.get("dominant_emotion"),
+        "summary": summary_data,
+        "disclaimer": "Language-based sentiment estimates only; not a medical or psychological diagnosis.",
+    }
+
+
+@router.get(
+    "/elders/{elder_id}/weekly-reports",
+    summary="List generated weekly sentiment PDF reports for an authorized elder",
+)
+def list_elder_weekly_reports(
+    elder_id: str,
+    limit: int = Query(20, ge=1, le=52),
+    caregiver_id: str = Depends(get_current_caregiver_id),
+):
+    """Lists weekly sentiment reports strictly for authorized elders."""
+    db = get_central_db()
+    _verify_elder_access(db, caregiver_id, elder_id)
+    rows = list_weekly_reports_for_elder(elder_id, limit=limit)
+    reports = [_format_weekly_report_public(r) for r in rows]
+    return {"elder_id": elder_id, "reports": reports, "count": len(reports)}
+
+
+@router.post(
+    "/elders/{elder_id}/weekly-reports/generate",
+    summary="Generate (or retrieve existing) weekly sentiment PDF report for an elder",
+)
+def generate_elder_weekly_report(
+    elder_id: str,
+    week_start: Optional[str] = Query(default=None, description="Optional YYYY-MM-DD inside target week"),
+    caregiver_id: str = Depends(get_current_caregiver_id),
+):
+    """
+    Generates a weekly sentiment PDF report for the last completed week (or specified week)
+    without duplicating reports for the same elder and reporting period.
+    """
+    db = get_central_db()
+    _verify_elder_access(db, caregiver_id, elder_id)
+    elder = db.get_elder_by_id(elder_id)
+    if not elder:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail=f"Elder '{elder_id}' not found.",
+        )
+
+    if week_start and week_start.strip():
+        try:
+            target_d = datetime.strptime(week_start.strip()[:10], "%Y-%m-%d").date()
+        except ValueError:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail="Invalid week_start format. Expected YYYY-MM-DD.",
+            )
+        w_start, w_end = get_week_bounds_for_date(target_d)
+    else:
+        w_start, w_end = get_completed_week_bounds()
+
+    meta, already_existed = generate_weekly_sentiment_report(
+        elder_id=elder_id,
+        elder_name=elder.name,
+        week_start=w_start,
+        week_end=w_end,
+    )
+    return {
+        "ok": True,
+        "already_existed": already_existed,
+        "report": _format_weekly_report_public(meta),
+    }
+
+
+@router.get(
+    "/elders/{elder_id}/weekly-reports/{report_id}/download",
+    summary="Download a weekly sentiment PDF report (authenticated caregiver only)",
+)
+def download_elder_weekly_report(
+    elder_id: str,
+    report_id: str,
+    caregiver_id: str = Depends(get_current_caregiver_id),
+):
+    """Streams the PDF report only if caregiver is linked to `elder_id` and owns the report."""
+    db = get_central_db()
+    _verify_elder_access(db, caregiver_id, elder_id)
+
+    report = get_weekly_report_by_id(report_id)
+    if not report or report.get("elder_id") != elder_id:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="Weekly sentiment report not found for this elder.",
+        )
+
+    pdf_path = Path(report["file_path"])
+    if not pdf_path.exists():
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="Report PDF file is unavailable on disk.",
+        )
+
+    dl_name = f"weekly_sentiment_{elder_id}_{report['week_start']}_to_{report['week_end']}.pdf"
+    return FileResponse(
+        path=str(pdf_path),
+        media_type="application/pdf",
+        filename=dl_name,
+    )
 
 
 # ==========================================

@@ -1,8 +1,12 @@
+import 'dart:convert';
 import 'dart:io';
 import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
+import 'package:http/http.dart' as http;
+import 'package:http/testing.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 import 'package:sqflite_common_ffi/sqflite_ffi.dart';
+import 'package:elderly_conv_copilot/main.dart';
 import 'package:elderly_conv_copilot/services/local_storage_service.dart';
 import 'package:elderly_conv_copilot/services/medication_reminder_service.dart';
 import 'package:elderly_conv_copilot/services/proactive_care_service.dart';
@@ -584,6 +588,377 @@ void main() {
 
       // 4. Irrelevant general conversation
       expect(ProactiveCareService.detectAdherenceIntent('ഇന്ന് നല്ല മഴയുണ്ട്'), isNull);
+    });
+
+    test('14. Proactive Care Service: Does not hijack normal food talk or stale reminders', () async {
+      final proactive = ProactiveCareService.instance;
+      proactive.clearActiveReminder();
+
+      // Seed a stale (2h old) unacknowledged reminder
+      final staleIso = DateTime.now().toUtc().subtract(const Duration(hours: 2)).toIso8601String();
+      await LocalStorageService.saveReminderHistoryItem(
+        reminderId: 'rem_stale_food_test',
+        userId: elderId,
+        medicationId: 'med_test_1',
+        medicineName: 'TestMed',
+        dosage: '10 mg',
+        scheduledDatetime: staleIso,
+        notificationDeliveredAt: staleIso,
+        reminderMessage: 'മരുന്ന് കഴിക്കാൻ സമയമായി.',
+        deliveryStatus: 'delivered',
+        adherenceStatus: 'not_acknowledged',
+      );
+
+      final staleResult = await proactive.processSpeechInput(
+        elderId: elderId,
+        userSpeech: 'അതെ',
+      );
+      expect(staleResult, isNull);
+
+      // Even with an active reminder, normal food talk without medicine words is NOT hijacked
+      proactive.setActiveReminder(
+        MedicationReminderItem(
+          reminderId: 'rem_active_food_test',
+          userId: elderId,
+          medicationId: 'med_test_1',
+          medicineName: 'TestMed',
+          dosage: '10 mg',
+          scheduledTime: '08:00 AM',
+        ),
+      );
+      final foodResult = await proactive.processSpeechInput(
+        elderId: elderId,
+        userSpeech: 'ഞാൻ രാവിലെ ദോശ കഴിച്ചു',
+      );
+      expect(foodResult, isNull);
+
+      // Explicit medicine response still works
+      final medResult = await proactive.processSpeechInput(
+        elderId: elderId,
+        userSpeech: 'ഞാൻ മരുന്ന് കഴിച്ചു',
+      );
+      expect(medResult, isNotNull);
+      expect(medResult!['intent'], equals('taken'));
+      proactive.clearActiveReminder();
+    });
+
+    test('15. Voice-based Malayalam Responses: Taken, Not Taken, 15m Snooze, and Default Snooze', () async {
+      final proactive = ProactiveCareService.instance;
+      proactive.clearActiveReminder();
+      MedicationReminderService.defaultSnoozeMinutes = 10;
+
+      // A. Taken variants
+      for (final phrase in ['കഴിച്ചു', 'അതെ, മരുന്ന് കഴിച്ചു', 'ഞാൻ കഴിച്ചുകഴിഞ്ഞു']) {
+        expect(ProactiveCareService.detectAdherenceIntent(phrase), equals('taken'));
+      }
+
+      // B. Not taken variants
+      for (final phrase in ['ഇതുവരെ കഴിച്ചിട്ടില്ല', 'ഇല്ല, കഴിച്ചിട്ടില്ല', 'കഴിക്കാൻ പറ്റിയില്ല']) {
+        expect(ProactiveCareService.detectAdherenceIntent(phrase), equals('not_taken'));
+      }
+
+      // C. Remind later with 15 min vs unspecified duration
+      expect(
+        ProactiveCareService.detectAdherenceIntent('പതിനഞ്ച് മിനിറ്റ് കഴിഞ്ഞ് ഓർമ്മിപ്പിക്കണം'),
+        equals('snoozed'),
+      );
+      expect(
+        ProactiveCareService.extractSnoozeMinutes('പതിനഞ്ച് മിനിറ്റ് കഴിഞ്ഞ് ഓർമ്മിപ്പിക്കണം'),
+        equals(15),
+      );
+      expect(
+        ProactiveCareService.extractSnoozeMinutes('15 മിനിറ്റ് കഴിഞ്ഞ് ഓർമ്മിപ്പിക്കൂ'),
+        equals(15),
+      );
+      expect(
+        ProactiveCareService.extractSnoozeMinutes('പിന്നീട് ഓർമ്മിപ്പിക്കണം'),
+        equals(10),
+      );
+
+      // Process 15-min snooze end-to-end
+      final remSnooze = MedicationReminderItem(
+        reminderId: 'rem_voice_snooze_15',
+        userId: elderId,
+        medicationId: 'med_1',
+        medicineName: 'Metformin',
+        dosage: '500 mg',
+        scheduledTime: '08:00 AM',
+      );
+      proactive.setActiveReminder(remSnooze);
+      final snoozeRes = await proactive.processSpeechInput(
+        elderId: elderId,
+        userSpeech: 'പതിനഞ്ച് മിനിറ്റ് കഴിഞ്ഞ് ഓർമ്മിപ്പിക്കണം',
+      );
+      expect(snoozeRes, isNotNull);
+      expect(snoozeRes!['intent'], equals('snoozed'));
+      expect(snoozeRes['snooze_minutes'], equals(15));
+      expect(snoozeRes['response'], contains('15 മിനിറ്റ്'));
+
+      final hist = await LocalStorageService.getReminderHistoryItem('rem_voice_snooze_15');
+      expect(hist?['adherence_status'], equals('postponed'));
+      expect(hist?['snooze_minutes'], equals(15));
+
+      // Process not_taken without recommending extra dose
+      final remNotTaken = MedicationReminderItem(
+        reminderId: 'rem_voice_not_taken',
+        userId: elderId,
+        medicationId: 'med_2',
+        medicineName: 'Amlodipine',
+        dosage: '5 mg',
+        scheduledTime: '09:00 AM',
+      );
+      proactive.setActiveReminder(remNotTaken);
+      final ntRes = await proactive.processSpeechInput(
+        elderId: elderId,
+        userSpeech: 'ഇതുവരെ കഴിച്ചിട്ടില്ല',
+      );
+      expect(ntRes, isNotNull);
+      expect(ntRes!['intent'], equals('not_taken'));
+      expect(ntRes['response'], contains('അധിക ഡോസ് കഴിക്കരുത്'));
+
+      final logs = await LocalStorageService.getMedicationLogs(elderId);
+      expect(logs.any((l) => l['taken_status'] == 'remind_later'), isTrue);
+      expect(logs.any((l) => l['taken_status'] == 'not_taken'), isTrue);
+
+      MedicationReminderService.instance.clearActiveSnoozeTimers();
+    });
+
+    test('16. Unclear Text & Silence Never Mark Medication as Taken', () async {
+      final proactive = ProactiveCareService.instance;
+      const remId = 'rem_unclear_silence_test';
+      await LocalStorageService.saveReminderHistoryItem(
+        reminderId: remId,
+        userId: elderId,
+        medicationId: 'med_1',
+        medicineName: 'Metformin',
+        dosage: '500 mg',
+        scheduledDatetime: DateTime.now().toUtc().toIso8601String(),
+        notificationDeliveredAt: DateTime.now().toUtc().toIso8601String(),
+        reminderMessage: 'മരുന്ന് കഴിച്ചോ?',
+        deliveryStatus: 'delivered',
+        adherenceStatus: 'not_acknowledged',
+      );
+      final item = MedicationReminderItem(
+        reminderId: remId,
+        userId: elderId,
+        medicationId: 'med_1',
+        medicineName: 'Metformin',
+        dosage: '500 mg',
+        scheduledTime: '08:00 AM',
+      );
+      proactive.setActiveReminder(item);
+
+      // Silence / empty speech
+      final emptyRes = await proactive.processSpeechInput(
+        elderId: elderId,
+        userSpeech: '',
+      );
+      expect(emptyRes, isNull);
+
+      // Garbled / unclear STT text
+      final unclearRes = await proactive.processSpeechInput(
+        elderId: elderId,
+        userSpeech: 'ബുംബ ലാല',
+      );
+      expect(unclearRes, isNull);
+
+      final rec = await LocalStorageService.getReminderHistoryItem(remId);
+      expect(rec?['adherence_status'], equals('not_acknowledged'));
+      proactive.clearActiveReminder();
+    });
+
+    test('17. Snoozed Reminder Survives App Restart Without Duplicates', () async {
+      final origItem = MedicationReminderItem(
+        reminderId: 'rem_restart_snooze_01',
+        userId: elderId,
+        medicationId: 'med_restart_1',
+        medicineName: 'Metformin',
+        dosage: '500 mg',
+        scheduledTime: '08:00 AM',
+      );
+
+      final snoozed = await MedicationReminderService.instance.snoozeReminder(
+        origItem,
+        minutes: 15,
+      );
+      expect(snoozed.parentReminderId, equals('rem_restart_snooze_01'));
+
+      // Simulate app restart: clear in-memory timers, close & reopen SQLite DB
+      MedicationReminderService.instance.clearActiveSnoozeTimers();
+      await LocalStorageService.closeDatabase();
+      await LocalStorageService.getDatabase(customPath: testDbPath);
+
+      final activeSnoozes = await LocalStorageService.getActiveSnoozedReminders(elderId);
+      expect(activeSnoozes.length, equals(1));
+      expect(activeSnoozes.first['reminder_id'], equals(snoozed.reminderId));
+      expect(activeSnoozes.first['snooze_minutes'], equals(15));
+
+      // Restoring snoozed reminders re-arms the timer cleanly
+      await MedicationReminderService.instance.restoreSnoozedReminders(elderId);
+      MedicationReminderService.instance.clearActiveSnoozeTimers();
+    });
+
+    test('18. Duplicate Voice Responses Do Not Duplicate Medication Records', () async {
+      final proactive = ProactiveCareService.instance;
+      final item = MedicationReminderItem(
+        reminderId: 'rem_dup_voice_01',
+        userId: elderId,
+        medicationId: 'med_dup_1',
+        medicineName: 'Aspirin',
+        dosage: '75 mg',
+        scheduledTime: '08:00 AM',
+      );
+
+      proactive.setActiveReminder(item);
+      final r1 = await proactive.processSpeechInput(
+        elderId: elderId,
+        userSpeech: 'അതെ, മരുന്ന് കഴിച്ചു',
+      );
+      expect(r1, isNotNull);
+
+      // Second duplicate voice confirmation for same reminder
+      proactive.setActiveReminder(item);
+      await MedicationReminderService.instance.recordAdherenceResponse(
+        elderId: elderId,
+        item: item,
+        response: 'taken',
+      );
+
+      final logs = await LocalStorageService.getMedicationLogs(elderId);
+      final matchingLogs =
+          logs.where((l) => l['id'] == 'log_rem_dup_voice_01_med_dup_1').toList();
+      expect(matchingLogs.length, equals(1));
+      expect(matchingLogs.first['taken_status'], equals('taken'));
+      proactive.clearActiveReminder();
+    });
+
+    test('19. Offline Voice Confirmation Syncs Correctly When Connectivity Returns', () async {
+      final item = MedicationReminderItem(
+        reminderId: 'rem_offline_sync_flutter_01',
+        userId: elderId,
+        medicationId: 'med_sync_1',
+        medicineName: 'Metformin',
+        dosage: '500 mg',
+        scheduledTime: '08:00 AM',
+      );
+
+      // Record while offline (no token/baseUrl)
+      await MedicationReminderService.instance.recordAdherenceResponse(
+        elderId: elderId,
+        item: item,
+        response: 'taken',
+      );
+
+      final pendingBefore = await LocalStorageService.getPendingSyncOperations(elderId);
+      expect(
+        pendingBefore.any((op) => op['action'] == 'acknowledge_reminder' && op['entity_id'] == item.reminderId),
+        isTrue,
+      );
+      expect(
+        pendingBefore.any((op) => op['action'] == 'log_medication'),
+        isTrue,
+      );
+
+      // Simulate connectivity returning with mock HTTP client
+      final mockClient = MockClient((req) async {
+        final body = jsonDecode(req.body) as Map<String, dynamic>;
+        final ops = (body['operations'] as List).map((o) => o['operation_id']).toList();
+        return http.Response(
+          jsonEncode({
+            'elder_id': elderId,
+            'processed_count': ops.length,
+            'synced_operations': ops,
+            'rejected_operations': [],
+            'server_time': DateTime.now().toUtc().toIso8601String(),
+          }),
+          200,
+        );
+      });
+
+      final syncResult = await LocalStorageService.syncPendingQueue(
+        elderId: elderId,
+        token: 'valid_token',
+        baseUrl: 'http://127.0.0.1:8000',
+        httpClient: mockClient,
+      );
+      expect(syncResult['status'], equals('success'));
+
+      final pendingAfter = await LocalStorageService.getPendingSyncOperations(elderId);
+      expect(pendingAfter, isEmpty);
+
+      final histAfter = await LocalStorageService.getReminderHistoryItem(item.reminderId);
+      expect(histAfter?['sync_status'], equals('synced'));
+      final logsAfter = await LocalStorageService.getMedicationLogs(elderId);
+      expect(logsAfter.first['sync_status'], equals('synced'));
+    });
+
+    testWidgets('20. ElderCareHome Replaces Mandatory Popup with Voice / Non-Blocking Flow', (tester) async {
+      tester.view.physicalSize = const Size(1200, 900);
+      tester.view.devicePixelRatio = 1.0;
+      addTearDown(() {
+        tester.view.resetPhysicalSize();
+        tester.view.resetDevicePixelRatio();
+      });
+
+      final spokenPrompts = <String>[];
+      await tester.pumpWidget(
+        MaterialApp(
+          home: ElderCareHome(
+            session: const {
+              'token': '',
+              'elder_id': elderId,
+              'name': 'അമ്മൂമ്മ',
+              'role': 'elder',
+            },
+            onLogout: () {},
+            testPlaySpeechOverride: (text, {audioUrl, waitForCompletion = false}) async {
+              spokenPrompts.add(text);
+            },
+          ),
+        ),
+      );
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 300));
+
+      await tester.runAsync(() async {
+        await Future.delayed(const Duration(milliseconds: 300));
+      });
+      await tester.pump();
+
+      final dueReminder = MedicationReminderItem(
+        reminderId: 'rem_ui_voice_01',
+        userId: elderId,
+        medicationId: 'med_ui_1',
+        medicineName: 'Metformin',
+        dosage: '500 mg',
+        scheduledTime: '08:00 AM',
+        reminderMessage: 'അമ്മൂമ്മേ, ഇപ്പോൾ നിങ്ങളുടെ Metformin 500 mg കഴിക്കേണ്ട സമയമായി. കഴിച്ചോ?',
+      );
+
+      MedicationReminderService.instance.triggerReminder(dueReminder);
+      for (int i = 0; i < 30; i++) {
+        await tester.runAsync(() => Future.delayed(const Duration(milliseconds: 25)));
+        await tester.pump(const Duration(milliseconds: 50));
+        if (find.byKey(const Key('medication_voice_fallback_banner')).evaluate().isNotEmpty) {
+          break;
+        }
+      }
+
+      // Mandatory modal popup must NOT be shown
+      expect(find.byType(MedicationReminderModal), findsNothing);
+      // Reminder was spoken aloud in Malayalam asking if taken
+      expect(spokenPrompts.any((s) => s.contains('Metformin') && s.contains('കഴിച്ചോ')), isTrue);
+      // Reminder prompt is added into conversation context
+      expect(find.textContaining('Metformin'), findsWidgets);
+      // Non-blocking fallback banner is displayed when STT is unavailable
+      expect(find.byKey(const Key('medication_voice_fallback_banner')), findsOneWidget);
+
+      // Clean up widget tree & pending short timers before tearDown closes SQLite
+      await tester.pumpWidget(const SizedBox.shrink());
+      await tester.pump(const Duration(seconds: 3));
+      await tester.runAsync(() async {
+        await Future.delayed(const Duration(milliseconds: 200));
+      });
     });
   });
 }

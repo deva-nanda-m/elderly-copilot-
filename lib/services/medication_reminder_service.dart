@@ -17,6 +17,9 @@ class MedicationReminderItem {
   final String deliveryStatus;
   final String adherenceStatus;
   final int snoozeCount;
+  final int? snoozeMinutes;
+  final String? snoozeUntil;
+  final String? parentReminderId;
   final List<Map<String, dynamic>> medicines;
 
   // Single-med backwards compatibility fields
@@ -34,12 +37,15 @@ class MedicationReminderItem {
     this.deliveryStatus = 'pending',
     this.adherenceStatus = 'not_acknowledged',
     this.snoozeCount = 0,
+    this.snoozeMinutes,
+    this.snoozeUntil,
+    this.parentReminderId,
     List<Map<String, dynamic>>? medicines,
     String medicationId = '',
     String medicineName = 'മരുന്ന്',
     String dosage = '',
     String? instructions,
-  })  : reminderId = reminderId ??
+  }) : reminderId = reminderId ??
             'rem_${userId ?? "elder"}_${DateTime.now().millisecondsSinceEpoch}',
         userId = userId ?? 'elder_default',
         scheduledTime = scheduledTime ?? '',
@@ -109,12 +115,12 @@ class MedicationReminderItem {
       final medListStr = medicines
           .map((m) => "${m['medicine_name']} (${m['dosage']})")
           .join(', ');
-      return "അമ്മേ, ഇപ്പോൾ നിങ്ങളുടെ മരുന്നുകൾ കഴിക്കേണ്ട സമയമായി: $medListStr. മരുന്ന് കഴിക്കാൻ മറക്കരുതേ.";
+      return "അമ്മേ, ഇപ്പോൾ നിങ്ങളുടെ മരുന്നുകൾ കഴിക്കേണ്ട സമയമായി: $medListStr. മരുന്നുകൾ കഴിച്ചോ?";
     }
     final instrText = (instructions != null && instructions!.trim().isNotEmpty)
         ? " ($instructions)"
         : "";
-    return "അമ്മേ, ഇപ്പോൾ നിങ്ങളുടെ $medicineName $dosage$instrText കഴിക്കേണ്ട സമയമായി. ഒരു ഗുളിക കഴിക്കാൻ മറക്കരുതേ.";
+    return "അമ്മേ, ഇപ്പോൾ നിങ്ങളുടെ $medicineName $dosage$instrText കഴിക്കേണ്ട സമയമായി. മരുന്ന് കഴിച്ചോ?";
   }
 
   Map<String, dynamic> toMap() {
@@ -128,6 +134,9 @@ class MedicationReminderItem {
       'delivery_status': deliveryStatus,
       'adherence_status': adherenceStatus,
       'snooze_count': snoozeCount,
+      'snooze_minutes': snoozeMinutes,
+      'snooze_until': snoozeUntil,
+      'parent_reminder_id': parentReminderId,
       'medicines': medicines,
       'medication_id': medicationId,
       'medicine_name': medicineName,
@@ -142,6 +151,16 @@ class MedicationReminderItem {
       medsList = (map['medicines'] as List)
           .map((e) => Map<String, dynamic>.from(e is Map ? e : {}))
           .toList();
+    } else if (map['medicines_json'] is String &&
+        (map['medicines_json'] as String).isNotEmpty) {
+      try {
+        final decoded = jsonDecode(map['medicines_json'] as String);
+        if (decoded is List) {
+          medsList = decoded
+              .map((e) => Map<String, dynamic>.from(e is Map ? e : {}))
+              .toList();
+        }
+      } catch (_) {}
     } else if (map['medication_id'] != null) {
       medsList = [
         {
@@ -163,6 +182,9 @@ class MedicationReminderItem {
       adherenceStatus:
           map['adherence_status']?.toString() ?? 'not_acknowledged',
       snoozeCount: (map['snooze_count'] as num?)?.toInt() ?? 0,
+      snoozeMinutes: (map['snooze_minutes'] as num?)?.toInt(),
+      snoozeUntil: map['snooze_until']?.toString(),
+      parentReminderId: map['parent_reminder_id']?.toString(),
       medicines: medsList,
       medicationId: map['medication_id']?.toString() ?? '',
       medicineName: map['medicine_name']?.toString() ?? 'മരുന്ന്',
@@ -213,8 +235,14 @@ class MedicationReminderService {
   // Callback for foreground reminder triggers
   void Function(MedicationReminderItem)? onForegroundReminderTriggered;
 
+  /// Configurable default snooze duration in minutes when elder does not specify one
+  static int defaultSnoozeMinutes = 10;
+
   // Track fired reminders in current day to avoid double-firing
   final Set<String> _recentlyTriggeredKeys = {};
+
+  // Active snooze timers keyed by root/parent reminderId to prevent duplicate snooze schedules
+  final Map<String, Timer> _activeSnoozeTimers = {};
 
   void _dispatchReminder(MedicationReminderItem item) {
     _reminderStreamController.add(item);
@@ -535,12 +563,12 @@ class MedicationReminderService {
       final medListStr = medicines
           .map((m) => "${m['medicine_name'] ?? m['name']} (${m['dosage']})")
           .join(', ');
-      return "അമ്മേ, ഇപ്പോൾ നിങ്ങളുടെ മരുന്നുകൾ കഴിക്കേണ്ട സമയമായി: $medListStr. മരുന്ന് കഴിക്കാൻ മറക്കരുതേ.";
+      return "അമ്മേ, ഇപ്പോൾ നിങ്ങളുടെ മരുന്നുകൾ കഴിക്കേണ്ട സമയമായി: $medListStr. മരുന്നുകൾ കഴിച്ചോ?";
     }
     final first = medicines.isNotEmpty ? medicines.first : <String, dynamic>{};
     final name = first['medicine_name'] ?? first['name'] ?? 'മരുന്ന്';
     final dose = first['dosage'] ?? '';
-    return "അമ്മേ, ഇപ്പോൾ നിങ്ങളുടെ $name $dose കഴിക്കേണ്ട സമയമായി. ഒരു ഗുളിക കഴിക്കാൻ മറക്കരുതേ.";
+    return "അമ്മേ, ഇപ്പോൾ നിങ്ങളുടെ $name $dose കഴിക്കേണ്ട സമയമായി. മരുന്ന് കഴിച്ചോ?";
   }
 
   // ---------------------------------------------------------------------------
@@ -611,6 +639,10 @@ class MedicationReminderService {
 
       await scheduleLocalNotification(reminder);
     }
+
+    // Restore any persisted snoozed reminders across app restarts
+    await restoreSnoozedReminders(elderId);
+
     debugPrint(
         "[MedicationReminder] Rescheduled ${slotGroups.length} reminder time slots for elder $elderId");
   }
@@ -710,43 +742,86 @@ class MedicationReminderService {
   // SNOOZE / REMIND LATER (REPEATED REMINDERS)
   // ---------------------------------------------------------------------------
 
-  /// Schedules a snooze reminder (defaults to 10 minutes from now)
-  Future<void> snoozeReminder(
+  /// Schedules a snooze reminder (defaults to [defaultSnoozeMinutes] when unspecified),
+  /// persists it in SQLite so it survives app restarts, and prevents duplicates.
+  Future<MedicationReminderItem> snoozeReminder(
     MedicationReminderItem item, {
-    int minutes = 10,
+    int? minutes,
   }) async {
-    final now = DateTime.now().add(Duration(minutes: minutes));
+    final effectiveMinutes =
+        (minutes != null && minutes > 0) ? minutes : defaultSnoozeMinutes;
+    final fireAt = DateTime.now().add(Duration(minutes: effectiveMinutes));
     final snoozedTimeStr =
-        "${now.hour.toString().padLeft(2, '0')}:${now.minute.toString().padLeft(2, '0')}";
+        "${fireAt.hour.toString().padLeft(2, '0')}:${fireAt.minute.toString().padLeft(2, '0')}";
+    final rootId = item.parentReminderId ?? item.reminderId;
+    final nextSnoozeCount = item.snoozeCount + 1;
     final snoozedItem = MedicationReminderItem(
-      reminderId: '${item.reminderId}_snooze_${item.snoozeCount + 1}',
+      reminderId: '${rootId}_snooze_$nextSnoozeCount',
       userId: item.userId,
       scheduledTime: snoozedTimeStr,
-      scheduledDatetime: now.toUtc().toIso8601String(),
+      scheduledDatetime: fireAt.toUtc().toIso8601String(),
       reminderMessage: item.reminderMessage,
       medicines: item.medicines,
       medicationId: item.medicationId,
       medicineName: item.medicineName,
       dosage: item.dosage,
       instructions: item.instructions,
-      snoozeCount: item.snoozeCount + 1,
+      snoozeCount: nextSnoozeCount,
+      snoozeMinutes: effectiveMinutes,
+      snoozeUntil: fireAt.toUtc().toIso8601String(),
+      parentReminderId: rootId,
     );
 
     debugPrint(
-        "[MedicationReminder] Snoozing reminder for ${item.medicineName} by $minutes min (new time: $snoozedTimeStr)");
+        "[MedicationReminder] Snoozing reminder for ${item.medicineName} by $effectiveMinutes min (new time: $snoozedTimeStr)");
+
+    // Cancel any existing snooze timer & child records for this root reminder to prevent duplicates
+    _activeSnoozeTimers[rootId]?.cancel();
+    await LocalStorageService.cancelPendingSnoozesForParent(rootId);
+
+    // Persist snoozed reminder in SQLite so it survives app restarts
+    await LocalStorageService.saveReminderHistoryItem(
+      reminderId: snoozedItem.reminderId,
+      userId: snoozedItem.userId,
+      medicationId: snoozedItem.medicines
+          .map((m) => m['medication_id']?.toString() ?? '')
+          .where((s) => s.isNotEmpty)
+          .join(', '),
+      medicineName: snoozedItem.medicines.isNotEmpty
+          ? snoozedItem.medicines.map((m) => m['medicine_name']).join(', ')
+          : snoozedItem.medicineName,
+      dosage: snoozedItem.medicines.isNotEmpty
+          ? snoozedItem.medicines.map((m) => m['dosage']).join(', ')
+          : snoozedItem.dosage,
+      scheduledDatetime: snoozedItem.scheduledDatetime,
+      reminderMessage: snoozedItem.malayalamPrompt,
+      deliveryStatus: 'pending',
+      adherenceStatus: 'not_acknowledged',
+      scheduledTime: snoozedTimeStr,
+      snoozeCount: nextSnoozeCount,
+      snoozeMinutes: effectiveMinutes,
+      snoozeUntil: snoozedItem.snoozeUntil,
+      parentReminderId: rootId,
+      medicinesJson: jsonEncode(snoozedItem.medicines),
+    );
 
     // 1. One-shot delayed timer for foreground app
-    Timer(Duration(minutes: minutes), () {
+    _activeSnoozeTimers[rootId] = Timer(Duration(minutes: effectiveMinutes), () async {
+      _activeSnoozeTimers.remove(rootId);
+      await LocalStorageService.updateReminderDeliveryStatus(
+        snoozedItem.reminderId,
+        'delivered',
+        deliveredAt: DateTime.now(),
+      );
       triggerReminder(snoozedItem);
     });
 
-    // 2. Scheduled local notification for background app
+    // 2. Scheduled local notification for background app (deterministic ID per rootId)
     if (!kIsWeb) {
-      final snoozeNotifId = generateNotificationId(
-          item.reminderId, 'snooze_${DateTime.now().millisecondsSinceEpoch}');
+      final snoozeNotifId = generateNotificationId(rootId, 'snooze');
       final payloadJson = jsonEncode(snoozedItem.toMap());
       final scheduledDate =
-          tz.TZDateTime.now(tz.local).add(Duration(minutes: minutes));
+          tz.TZDateTime.now(tz.local).add(Duration(minutes: effectiveMinutes));
 
       const androidDetails = AndroidNotificationDetails(
         'medication_reminders',
@@ -774,6 +849,52 @@ class MedicationReminderService {
       } catch (e) {
         debugPrint(
             "[MedicationReminder] Snooze notification scheduling error: $e");
+      }
+    }
+
+    return snoozedItem;
+  }
+
+  /// Restores persisted pending snoozed reminders after an app restart
+  Future<void> restoreSnoozedReminders(String elderId) async {
+    final pendingSnoozes =
+        await LocalStorageService.getActiveSnoozedReminders(elderId);
+    if (pendingSnoozes.isEmpty) return;
+
+    final nowUtc = DateTime.now().toUtc();
+    for (final row in pendingSnoozes) {
+      final snoozeUntilStr = row['snooze_until']?.toString();
+      final fireUtc =
+          snoozeUntilStr != null ? DateTime.tryParse(snoozeUntilStr)?.toUtc() : null;
+      if (fireUtc == null) continue;
+
+      final item = MedicationReminderItem.fromMap(row);
+      final rootId = item.parentReminderId ?? item.reminderId;
+      if (_activeSnoozeTimers.containsKey(rootId)) continue;
+
+      final remaining = fireUtc.difference(nowUtc);
+      if (remaining.inSeconds <= 0) {
+        // Snooze deadline elapsed while app was closed; deliver if within 4 hours
+        if (remaining.inHours.abs() <= 4) {
+          await LocalStorageService.updateReminderDeliveryStatus(
+            item.reminderId,
+            'delivered',
+            deliveredAt: DateTime.now(),
+          );
+          triggerReminder(item);
+        } else {
+          await LocalStorageService.cancelPendingSnoozesForParent(rootId);
+        }
+      } else {
+        _activeSnoozeTimers[rootId] = Timer(remaining, () async {
+          _activeSnoozeTimers.remove(rootId);
+          await LocalStorageService.updateReminderDeliveryStatus(
+            item.reminderId,
+            'delivered',
+            deliveredAt: DateTime.now(),
+          );
+          triggerReminder(item);
+        });
       }
     }
   }
@@ -866,6 +987,14 @@ class MedicationReminderService {
         final reminderId =
             'rem_${elderId}_${now.year}${now.month.toString().padLeft(2, '0')}${now.day.toString().padLeft(2, '0')}_${timeStr.replaceAll(' ', '_')}';
 
+        // Skip if this dose was already delivered or acknowledged in SQLite (survives restarts)
+        final existing = await LocalStorageService.getReminderHistoryItem(reminderId);
+        if (existing != null &&
+            (existing['delivery_status'] == 'delivered' ||
+                existing['adherence_status'] != 'not_acknowledged')) {
+          continue;
+        }
+
         final message = await generateReminderMessage(
           userId: elderId,
           medicines: medList,
@@ -895,6 +1024,8 @@ class MedicationReminderService {
           reminderMessage: item.malayalamPrompt,
           deliveryStatus: 'delivered',
           adherenceStatus: 'not_acknowledged',
+          scheduledTime: item.scheduledTime,
+          medicinesJson: jsonEncode(item.medicines),
         );
 
         triggerReminder(item);
@@ -956,41 +1087,106 @@ class MedicationReminderService {
   // RESPONSE RECORDING & SYNCHRONIZATION
   // ---------------------------------------------------------------------------
 
+  /// Cancels all active snooze timers (for tests or dispose)
+  void clearActiveSnoozeTimers() {
+    for (final t in _activeSnoozeTimers.values) {
+      t.cancel();
+    }
+    _activeSnoozeTimers.clear();
+  }
+
   /// Records the elder's response:
   /// - 'taken' (കഴിച്ചു)
-  /// - 'snoozed' / 'remind_later' (പിന്നീട്)
-  /// - 'skipped' / 'not_taken' (കഴിച്ചില്ല)
+  /// - 'remind_later' / 'snoozed' (പിന്നീട്)
+  /// - 'not_taken' / 'skipped' (കഴിച്ചില്ല)
   Future<void> recordAdherenceResponse({
     required String elderId,
     required MedicationReminderItem item,
-    required String response, // 'taken', 'snoozed', 'skipped', 'not_taken'
+    required String response, // 'taken', 'remind_later', 'snoozed', 'not_taken', 'skipped'
+    int? snoozeMinutes,
     String? token,
     String? baseUrl,
     http.Client? httpClient,
   }) async {
     final now = DateTime.now();
-    final adherenceStatus = (response == 'taken')
-        ? 'taken'
-        : ((response == 'snoozed' || response == 'remind_later')
-            ? 'postponed'
-            : 'not_taken');
+    final isPostpone = (response == 'snoozed' ||
+        response == 'remind_later' ||
+        response == 'postponed');
+    final isTaken = (response == 'taken');
+    final adherenceStatus =
+        isTaken ? 'taken' : (isPostpone ? 'postponed' : 'not_taken');
+    final logTakenStatus =
+        isTaken ? 'taken' : (isPostpone ? 'remind_later' : 'not_taken');
+
+    // Duplicate acknowledgement guard: do not create duplicate logs if already acknowledged with same terminal status
+    final existingHistory =
+        await LocalStorageService.getReminderHistoryItem(item.reminderId);
+    if (existingHistory != null) {
+      final prevStatus = existingHistory['adherence_status']?.toString();
+      if ((prevStatus == 'taken' || prevStatus == 'not_taken') &&
+          prevStatus == adherenceStatus) {
+        debugPrint(
+            "[MedicationReminder] Duplicate adherence response ignored for ${item.reminderId} ($adherenceStatus)");
+        return;
+      }
+    } else {
+      // Ensure reminder history record exists locally before acknowledging (e.g. direct test or notification)
+      await LocalStorageService.saveReminderHistoryItem(
+        reminderId: item.reminderId,
+        userId: elderId,
+        medicationId: item.medicationId,
+        medicineName: item.medicines.isNotEmpty
+            ? item.medicines.map((m) => m['medicine_name']).join(', ')
+            : item.medicineName,
+        dosage: item.medicines.isNotEmpty
+            ? item.medicines.map((m) => m['dosage']).join(', ')
+            : item.dosage,
+        scheduledDatetime: item.scheduledDatetime,
+        notificationDeliveredAt: now.toUtc().toIso8601String(),
+        reminderMessage: item.malayalamPrompt,
+        deliveryStatus: 'delivered',
+        adherenceStatus: 'not_acknowledged',
+        scheduledTime: item.scheduledTime,
+        snoozeCount: item.snoozeCount,
+        parentReminderId: item.parentReminderId,
+        medicinesJson: jsonEncode(item.medicines),
+      );
+    }
+
+    final effectiveSnoozeMinutes =
+        isPostpone ? (snoozeMinutes ?? defaultSnoozeMinutes) : null;
+    final snoozeUntilIso = isPostpone
+        ? now.add(Duration(minutes: effectiveSnoozeMinutes!)).toUtc().toIso8601String()
+        : null;
 
     debugPrint(
-        "[MedicationReminder] Recording adherence response '$response' ($adherenceStatus) for ${item.medicineName} (reminderId: ${item.reminderId})");
+        "[MedicationReminder] Recording adherence response '$logTakenStatus' ($adherenceStatus) for ${item.medicineName} (reminderId: ${item.reminderId})");
 
     // 1. Acknowledge in local SQLite reminder history table
     await LocalStorageService.acknowledgeReminderHistoryItem(
       item.reminderId,
       adherenceStatus,
       acknowledgedAt: now,
-      notes: "Response: $response (snooze_count: ${item.snoozeCount})",
+      notes: "Response: $logTakenStatus (snooze_count: ${item.snoozeCount})",
+      snoozeMinutes: effectiveSnoozeMinutes,
+      snoozeUntil: snoozeUntilIso,
     );
 
-    // 2. Also save to medication_logs for each individual medicine in the reminder
-    for (final med in item.medicines) {
+    // 2. Save deterministic log per (reminderId, medicineId) so duplicates never create extra rows
+    final medsToLog = item.medicines.isNotEmpty
+        ? item.medicines
+        : [
+            {
+              'medication_id': item.medicationId,
+              'medicine_name': item.medicineName,
+            }
+          ];
+    for (int i = 0; i < medsToLog.length; i++) {
+      final med = medsToLog[i];
       final medId = med['medication_id']?.toString() ?? item.medicationId;
       final medName = med['medicine_name']?.toString() ?? item.medicineName;
-      final logId = 'log_${elderId}_${medId}_${now.millisecondsSinceEpoch}';
+      final safeMedKey = medId.isNotEmpty ? medId : 'med_$i';
+      final logId = 'log_${item.reminderId}_$safeMedKey';
 
       await LocalStorageService.saveMedicationLog(
         id: logId,
@@ -998,8 +1194,8 @@ class MedicationReminderService {
         medicineId: medId,
         medicineName: medName,
         scheduledTime: item.scheduledTime,
-        takenStatus: response,
-        takenAt: now.toUtc().toIso8601String(),
+        takenStatus: logTakenStatus,
+        takenAt: isTaken ? now.toUtc().toIso8601String() : null,
         notes: "Reminder ID: ${item.reminderId}, Adherence: $adherenceStatus",
         timestamp: now,
         syncStatus: 'pending',
@@ -1007,17 +1203,26 @@ class MedicationReminderService {
     }
 
     // 3. Action handling
-    if (response == 'snoozed' || response == 'remind_later') {
-      await snoozeReminder(item, minutes: 10);
-    } else if (response == 'taken') {
+    final rootId = item.parentReminderId ?? item.reminderId;
+    if (isPostpone) {
+      await snoozeReminder(item, minutes: effectiveSnoozeMinutes);
+    } else if (isTaken) {
+      _activeSnoozeTimers[rootId]?.cancel();
+      _activeSnoozeTimers.remove(rootId);
+      await LocalStorageService.cancelPendingSnoozesForParent(rootId);
       await cancelReminder(item.reminderId, item.scheduledTime);
+      await cancelReminder(rootId, 'snooze');
+    } else {
+      // not_taken: cancel pending snoozes for this reminder without recommending extra dose
+      _activeSnoozeTimers[rootId]?.cancel();
+      _activeSnoozeTimers.remove(rootId);
+      await LocalStorageService.cancelPendingSnoozesForParent(rootId);
     }
 
     // 4. Try immediate backend sync if token & baseUrl are provided
     if (token != null && token.isNotEmpty && baseUrl != null) {
       final client = httpClient ?? http.Client();
       try {
-        // Acknowledge reminder on backend
         final ackUrl = Uri.parse(
             '$baseUrl/api/medications/reminders/${item.reminderId}/acknowledge');
         final ackRes = await client.post(
@@ -1030,11 +1235,17 @@ class MedicationReminderService {
             'user_id': elderId,
             'adherence_status': adherenceStatus,
             'acknowledged_at': now.toUtc().toIso8601String(),
+            'snooze_minutes': ?effectiveSnoozeMinutes,
             'notes': "Recorded via ElderCare Copilot",
           }),
         );
         if (ackRes.statusCode == 200) {
           await LocalStorageService.markReminderHistorySynced(item.reminderId);
+          for (int i = 0; i < medsToLog.length; i++) {
+            final medId = medsToLog[i]['medication_id']?.toString() ?? item.medicationId;
+            final safeMedKey = medId.isNotEmpty ? medId : 'med_$i';
+            await LocalStorageService.markMedicationLogSynced('log_${item.reminderId}_$safeMedKey');
+          }
           debugPrint(
               "[MedicationReminder] Reminder acknowledgement synced with backend: ${item.reminderId}");
         }
@@ -1049,6 +1260,7 @@ class MedicationReminderService {
 
   void dispose() {
     _foregroundCheckTimer?.cancel();
+    clearActiveSnoozeTimers();
     _reminderStreamController.close();
   }
 }

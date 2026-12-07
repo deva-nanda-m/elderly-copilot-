@@ -44,6 +44,29 @@ def init_db(db_path: Optional[Path] = None):
             CREATE INDEX IF NOT EXISTS idx_records_session 
             ON sentiment_records(session_id);
         """)
+        conn.execute("""
+            CREATE TABLE IF NOT EXISTS weekly_sentiment_reports (
+                id TEXT PRIMARY KEY,
+                elder_id TEXT NOT NULL,
+                week_start TEXT NOT NULL,
+                week_end TEXT NOT NULL,
+                timezone TEXT NOT NULL DEFAULT 'Asia/Kolkata',
+                generated_at TEXT NOT NULL,
+                file_path TEXT NOT NULL,
+                total_messages INTEGER NOT NULL DEFAULT 0,
+                total_sessions INTEGER NOT NULL DEFAULT 0,
+                insufficient_data INTEGER NOT NULL DEFAULT 0,
+                average_confidence REAL,
+                dominant_sentiment TEXT,
+                dominant_emotion TEXT,
+                summary_json TEXT,
+                UNIQUE(elder_id, week_start, week_end)
+            );
+        """)
+        conn.execute("""
+            CREATE INDEX IF NOT EXISTS idx_weekly_reports_elder_period
+            ON weekly_sentiment_reports(elder_id, week_start DESC);
+        """)
         conn.commit()
 
 
@@ -349,3 +372,138 @@ def get_historical_trends(
         "top_emotions": top_emotions,
         "wellbeing_alerts": alerts,
     }
+
+
+def get_records_for_elder_all(elder_id: str, db_path: Optional[Path] = None) -> List[Dict[str, Any]]:
+    """Retrieves all sentiment records for an elder ordered chronologically."""
+    init_db(db_path)
+    with get_db_connection(db_path) as conn:
+        cursor = conn.execute(
+            "SELECT * FROM sentiment_records WHERE elder_id = ? ORDER BY timestamp ASC",
+            (elder_id,),
+        )
+        return [dict(row) for row in cursor.fetchall()]
+
+
+def save_weekly_report_metadata(
+    *,
+    report_id: str,
+    elder_id: str,
+    week_start: str,
+    week_end: str,
+    timezone_name: str,
+    generated_at: str,
+    file_path: str,
+    total_messages: int,
+    total_sessions: int,
+    insufficient_data: bool,
+    average_confidence: Optional[float],
+    dominant_sentiment: Optional[str],
+    dominant_emotion: Optional[str],
+    summary_json: str,
+    db_path: Optional[Path] = None,
+) -> Tuple[Dict[str, Any], bool]:
+    """
+    Inserts weekly report metadata atomically.
+    Returns (record_dict, already_existed).
+    """
+    init_db(db_path)
+    with get_db_connection(db_path) as conn:
+        existing = conn.execute(
+            "SELECT * FROM weekly_sentiment_reports WHERE elder_id = ? AND week_start = ? AND week_end = ?",
+            (elder_id, week_start, week_end),
+        ).fetchone()
+        if existing:
+            d = dict(existing)
+            d["insufficient_data"] = bool(d.get("insufficient_data", 0))
+            return d, True
+
+        try:
+            conn.execute(
+                """
+                INSERT INTO weekly_sentiment_reports
+                (id, elder_id, week_start, week_end, timezone, generated_at, file_path,
+                 total_messages, total_sessions, insufficient_data, average_confidence,
+                 dominant_sentiment, dominant_emotion, summary_json)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    report_id, elder_id, week_start, week_end, timezone_name, generated_at, file_path,
+                    total_messages, total_sessions, 1 if insufficient_data else 0,
+                    average_confidence, dominant_sentiment, dominant_emotion, summary_json,
+                ),
+            )
+            conn.commit()
+        except sqlite3.IntegrityError:
+            existing = conn.execute(
+                "SELECT * FROM weekly_sentiment_reports WHERE elder_id = ? AND week_start = ? AND week_end = ?",
+                (elder_id, week_start, week_end),
+            ).fetchone()
+            d = dict(existing)
+            d["insufficient_data"] = bool(d.get("insufficient_data", 0))
+            return d, True
+
+        row = conn.execute("SELECT * FROM weekly_sentiment_reports WHERE id = ?", (report_id,)).fetchone()
+        d = dict(row)
+        d["insufficient_data"] = bool(d.get("insufficient_data", 0))
+        return d, False
+
+
+def get_weekly_report_by_period(
+    elder_id: str,
+    week_start: str,
+    week_end: str,
+    db_path: Optional[Path] = None,
+) -> Optional[Dict[str, Any]]:
+    init_db(db_path)
+    with get_db_connection(db_path) as conn:
+        row = conn.execute(
+            "SELECT * FROM weekly_sentiment_reports WHERE elder_id = ? AND week_start = ? AND week_end = ?",
+            (elder_id, week_start, week_end),
+        ).fetchone()
+        if not row:
+            return None
+        d = dict(row)
+        d["insufficient_data"] = bool(d.get("insufficient_data", 0))
+        return d
+
+
+def list_weekly_reports_for_elder(
+    elder_id: str,
+    limit: int = 20,
+    db_path: Optional[Path] = None,
+) -> List[Dict[str, Any]]:
+    init_db(db_path)
+    with get_db_connection(db_path) as conn:
+        rows = conn.execute(
+            """
+            SELECT * FROM weekly_sentiment_reports
+            WHERE elder_id = ?
+            ORDER BY week_start DESC, generated_at DESC
+            LIMIT ?
+            """,
+            (elder_id, limit),
+        ).fetchall()
+        res = []
+        for r in rows:
+            d = dict(r)
+            d["insufficient_data"] = bool(d.get("insufficient_data", 0))
+            res.append(d)
+        return res
+
+
+def get_weekly_report_by_id(
+    report_id: str,
+    db_path: Optional[Path] = None,
+) -> Optional[Dict[str, Any]]:
+    init_db(db_path)
+    with get_db_connection(db_path) as conn:
+        row = conn.execute(
+            "SELECT * FROM weekly_sentiment_reports WHERE id = ?",
+            (report_id,),
+        ).fetchone()
+        if not row:
+            return None
+        d = dict(row)
+        d["insufficient_data"] = bool(d.get("insufficient_data", 0))
+        return d

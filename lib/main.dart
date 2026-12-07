@@ -16,7 +16,6 @@ import 'services/proactive_care_service.dart';
 import 'services/web_camera_service.dart';
 import 'screens/auth_screen.dart';
 import 'screens/emergency_sos_dialog.dart';
-import 'screens/medication_reminder_dialog.dart';
 import 'screens/profile_screen.dart';
 
 void main() {
@@ -140,11 +139,15 @@ class ChatMessage {
 class ElderCareHome extends StatefulWidget {
   final Map<String, String> session;
   final VoidCallback onLogout;
+  @visibleForTesting
+  final Future<void> Function(String text, {String? audioUrl, bool waitForCompletion})?
+      testPlaySpeechOverride;
 
   const ElderCareHome({
     super.key,
     required this.session,
     required this.onLogout,
+    this.testPlaySpeechOverride,
   });
 
   @override
@@ -165,7 +168,8 @@ class _ElderCareHomeState extends State<ElderCareHome>
   final ScrollController scrollController = ScrollController();
 
   // Audio & Voice engines
-  final AudioPlayer audioPlayer = AudioPlayer();
+  AudioPlayer? _audioPlayer;
+  AudioPlayer get audioPlayer => _audioPlayer ??= AudioPlayer();
   final FlutterTts flutterTts = FlutterTts();
   final stt.SpeechToText speechToText = stt.SpeechToText();
 
@@ -205,7 +209,7 @@ class _ElderCareHomeState extends State<ElderCareHome>
   String get elderId => widget.session['elder_id'] ?? 'elder_default';
   String get elderName => _customElderName ?? widget.session['name'] ?? 'അപ്പൂപ്പൻ';
   String get token => widget.session['token'] ?? '';
-  late final String sessionId;
+  late String sessionId;
 
   // ----------------------------------------------------------
   // STEP 3: PERSISTENCE & SYNC STATES
@@ -582,12 +586,33 @@ class _ElderCareHomeState extends State<ElderCareHome>
   }
 
   // ----------------------------------------------------------
-  // PROACTIVE MEDICATION REMINDERS STATE & METHODS
+  // PROACTIVE MEDICATION REMINDERS STATE & METHODS (VOICE-BASED)
   // ----------------------------------------------------------
 
   StreamSubscription<MedicationReminderItem>? _reminderSubscription;
-  bool _isShowingMedicationDialog = false;
+  bool _isDeliveringMedicationVoiceFlow = false;
+  MedicationReminderItem? _awaitingVoiceConfirmationReminder;
+  MedicationReminderItem? _fallbackReminder;
+  bool _isAppInForeground = true;
+  int _medicationClarificationAttempts = 0;
+  Timer? _medicationListenTimeoutTimer;
+  void Function(String errorMsg)? _medicationSttErrorHandler;
+  Completer<void>? _activeSpeechCompleter;
   List<Map<String, dynamic>> activeMedications = [];
+
+  bool get _isForegroundReady {
+    final ls = WidgetsBinding.instance.lifecycleState;
+    return _isAppInForeground &&
+        (ls == null ||
+            ls == AppLifecycleState.resumed ||
+            ls == AppLifecycleState.inactive);
+  }
+
+  void _completeActiveSpeech() {
+    if (_activeSpeechCompleter != null && !_activeSpeechCompleter!.isCompleted) {
+      _activeSpeechCompleter!.complete();
+    }
+  }
 
   Future<void> _initMedicationReminders() async {
     await MedicationReminderService.instance.initialize(
@@ -596,12 +621,84 @@ class _ElderCareHomeState extends State<ElderCareHome>
           _handleForegroundReminder(reminder);
         }
       },
-      conversationBusyChecker: () => (isSpeaking || isListening || isThinking),
+      conversationBusyChecker: () => (isSpeaking ||
+          isListening ||
+          isThinking ||
+          _isDeliveringMedicationVoiceFlow ||
+          _awaitingVoiceConfirmationReminder != null),
       activeElderIdProvider: () => elderId,
     );
 
     await MedicationReminderService.instance.requestPermissions();
     await _loadAndSyncMedications();
+
+    ProactiveCareService.instance.startBackendCheckinPolling(
+      elderId: elderId,
+      baseUrl: baseUrl,
+      token: token,
+      isConversationBusy: () => (isSpeaking ||
+          isListening ||
+          isThinking ||
+          _isDeliveringMedicationVoiceFlow ||
+          _awaitingVoiceConfirmationReminder != null),
+      onCheckinReceived: _handleIncomingProactiveCheckin,
+    );
+  }
+
+  Future<void> _handleIncomingProactiveCheckin(Map<String, dynamic> checkin) async {
+    if (!mounted) return;
+    final promptText = _sanitizeResponseText(checkin['prompt_text']?.toString() ?? '');
+    if (promptText.isEmpty) return;
+
+    final proactiveSessionId = checkin['session_id']?.toString();
+    if (proactiveSessionId != null && proactiveSessionId.isNotEmpty && proactiveSessionId != sessionId) {
+      if (_sessionStarted) {
+        await _endCurrentSession(status: 'completed');
+      }
+      sessionId = proactiveSessionId;
+      _sessionStarted = true;
+      _sessionEnded = false;
+    }
+
+    final targetSessId = proactiveSessionId ?? sessionId;
+    final audioUrl = checkin['audio_url']?.toString();
+    final msgId = 'msg_${elderId}_${checkin['id'] ?? DateTime.now().millisecondsSinceEpoch}_a';
+    if (messages.any((m) => m.id == msgId)) return;
+
+    final botMsg = ChatMessage(
+      id: msgId,
+      elderId: elderId,
+      sessionId: targetSessId,
+      text: promptText,
+      isUser: false,
+      audioUrl: audioUrl,
+      timestamp: DateTime.now(),
+      syncStatus: 'synced',
+      interactionSource: 'proactive_checkin',
+    );
+
+    await LocalStorageService.saveChatMessage(
+      id: botMsg.id,
+      elderId: botMsg.elderId,
+      sessionId: botMsg.sessionId,
+      role: 'assistant',
+      text: botMsg.text,
+      audioUrl: botMsg.audioUrl,
+      timestamp: botMsg.timestamp,
+      metadata: const {
+        'interaction_type': 'system_initiated',
+        'interaction_source': 'proactive_checkin',
+      },
+      syncStatus: 'synced',
+    );
+
+    if (mounted) {
+      setState(() {
+        messages.add(botMsg);
+      });
+      scrollToBottom();
+      await playSpeech(promptText, audioUrl: audioUrl);
+    }
   }
 
   Future<void> _loadAndSyncMedications() async {
@@ -680,88 +777,131 @@ class _ElderCareHomeState extends State<ElderCareHome>
 
   Future<void> _handleForegroundReminder(MedicationReminderItem reminder) async {
     if (!mounted) return;
-    if (_isShowingMedicationDialog) {
-      debugPrint("[MedicationReminder] Modal dialog already active; queuing reminder ${reminder.medicineName}");
+    if (_isDeliveringMedicationVoiceFlow ||
+        _awaitingVoiceConfirmationReminder != null ||
+        isSpeaking ||
+        isListening ||
+        isThinking) {
+      debugPrint(
+          "[MedicationReminder] Conversation busy; queuing reminder: ${reminder.medicineName}");
       MedicationReminderService.instance.queuePendingReminder(reminder);
       return;
     }
 
-    if (isSpeaking || isListening || isThinking) {
-      debugPrint("[MedicationReminder] Conversation busy (speaking: $isSpeaking, listening: $isListening, thinking: $isThinking). Queuing reminder: ${reminder.medicineName}");
-      MedicationReminderService.instance.queuePendingReminder(reminder);
-      return;
-    }
-
-    _isShowingMedicationDialog = true;
+    _isDeliveringMedicationVoiceFlow = true;
+    _awaitingVoiceConfirmationReminder = reminder;
+    _fallbackReminder = null;
+    _medicationClarificationAttempts = 0;
     ProactiveCareService.instance.setActiveReminder(reminder);
-    debugPrint("[MedicationReminder] Foreground reminder triggered for ${reminder.medicineName} at ${reminder.scheduledTime}");
+    debugPrint(
+        "[MedicationReminder] Voice reminder triggered for ${reminder.medicineName} at ${reminder.scheduledTime}");
 
     final promptText = reminder.malayalamPrompt;
     final medSummary = reminder.medicines.length > 1
         ? reminder.medicines.map((m) => m['medicine_name']).join(', ')
         : "${reminder.medicineName} (${reminder.dosage})";
 
-    // 1. High-contrast floating notification alert
-    if (!mounted) return;
-    try {
-      ScaffoldMessenger.of(context).showSnackBar(
-        SnackBar(
-          duration: const Duration(seconds: 8),
-          backgroundColor: const Color(0xFF00796B),
-          behavior: SnackBarBehavior.floating,
-          content: Row(
-            children: [
-              const Icon(Icons.medication_rounded, color: Colors.white, size: 28),
-              const SizedBox(width: 12),
-              Expanded(
-                child: Text(
-                  "💊 മരുന്ന് സമയം: $medSummary",
-                  style: const TextStyle(fontWeight: FontWeight.bold, fontSize: 16),
-                ),
-              ),
-            ],
-          ),
-        ),
+    // Preserve active session if already started; otherwise start a proactive_reminder session
+    if (!_sessionStarted) {
+      _sessionStarted = true;
+      _sessionEnded = false;
+      await LocalStorageService.startInteractionSession(
+        elderId: elderId,
+        sessionId: sessionId,
+        interactionType: 'system_initiated',
+        interactionSource: 'proactive_reminder',
       );
-    } catch (_) {}
+    }
 
-    // 2. Play speech safely without race condition
-    _speakReminderPrompt(promptText);
+    final reminderMsgId =
+        'msg_${elderId}_rem_${reminder.reminderId}_${DateTime.now().millisecondsSinceEpoch}_a';
+    final reminderBotMsg = ChatMessage(
+      id: reminderMsgId,
+      elderId: elderId,
+      sessionId: sessionId,
+      text: promptText,
+      isUser: false,
+      timestamp: DateTime.now(),
+      syncStatus: 'synced',
+      interactionSource: 'proactive_reminder',
+    );
+    await LocalStorageService.saveChatMessage(
+      id: reminderBotMsg.id,
+      elderId: elderId,
+      sessionId: sessionId,
+      role: 'assistant',
+      text: promptText,
+      timestamp: reminderBotMsg.timestamp,
+      metadata: {
+        'interaction_type': 'system_initiated',
+        'interaction_source': 'proactive_reminder',
+        'reminder_id': reminder.reminderId,
+      },
+      syncStatus: 'synced',
+    );
 
-    // 3. Accessible Senior Reminder Modal with try/finally to prevent state lockout
-    try {
-      if (!mounted) return;
-      await MedicationReminderModal.show(
-        context: context,
-        reminder: reminder,
-        isSpeaking: isSpeaking,
-        onReplaySpeech: () {
-          _speakReminderPrompt(promptText);
-        },
-        onResponseSelected: (response) async {
-          await _handleMedicationResponse(reminder, response);
-        },
-      );
-    } catch (e) {
-      debugPrint("[MedicationReminder] MedicationReminderModal show error: $e");
-    } finally {
-      _isShowingMedicationDialog = false;
-      ProactiveCareService.instance.markReminderDelivered(reminder.reminderId);
-      Future.delayed(const Duration(milliseconds: 500), () {
-        if (mounted) {
-          MedicationReminderService.instance.processNextPendingReminder();
-        }
+    if (mounted) {
+      setState(() {
+        messages.add(reminderBotMsg);
       });
+      scrollToBottom();
+    }
+
+    // Show non-blocking high-contrast status snackbar
+    if (mounted) {
+      try {
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(
+            duration: const Duration(seconds: 6),
+            backgroundColor: const Color(0xFF00796B),
+            behavior: SnackBarBehavior.floating,
+            content: Row(
+              children: [
+                const Icon(Icons.medication_rounded, color: Colors.white, size: 28),
+                const SizedBox(width: 12),
+                Expanded(
+                  child: Text(
+                    "💊 മരുന്ന് സമയം: $medSummary",
+                    style: const TextStyle(fontWeight: FontWeight.bold, fontSize: 16),
+                  ),
+                ),
+              ],
+            ),
+          ),
+        );
+      } catch (_) {}
+    }
+
+    // If app is not in foreground, do NOT attempt automatic TTS/mic activation;
+    // keep non-blocking fallback banner ready when elder returns to foreground.
+    if (!_isForegroundReady) {
+      _finishMedicationVoiceFlowToFallback(reminder);
+      return;
+    }
+
+    // 1. Speak natural Malayalam reminder + question ("...കഴിച്ചോ?") and await completion
+    await _speakReminderPrompt(promptText, waitForCompletion: true);
+    ProactiveCareService.instance.markReminderDelivered(reminder.reminderId);
+
+    // 2. Automatically activate existing STT to listen for Malayalam voice confirmation
+    if (mounted && _isForegroundReady && _awaitingVoiceConfirmationReminder?.reminderId == reminder.reminderId) {
+      await _startMedicationVoiceListening(reminder);
+    } else {
+      _finishMedicationVoiceFlowToFallback(reminder);
     }
   }
 
-  Future<void> _speakReminderPrompt(String promptText) async {
+  Future<void> _speakReminderPrompt(
+    String promptText, {
+    bool waitForCompletion = false,
+  }) async {
     debugPrint("[MedicationReminder] Speaking reminder prompt: $promptText");
     try {
-      await playSpeech(promptText);
+      await playSpeech(promptText, waitForCompletion: waitForCompletion);
       debugPrint("[MedicationReminder] Reminder speech playback finished");
     } catch (e) {
-      debugPrint("[MedicationReminder] Speech playback error: $e. Using local flutterTts fallback.");
+      debugPrint(
+          "[MedicationReminder] Speech playback error: $e. Using local flutterTts fallback.");
       try {
         if (mounted) setState(() => isSpeaking = true);
         await flutterTts.speak(promptText);
@@ -772,19 +912,302 @@ class _ElderCareHomeState extends State<ElderCareHome>
     }
   }
 
-  Future<void> _handleMedicationResponse(MedicationReminderItem reminder, String response) async {
+  void _finishMedicationVoiceFlowToFallback(MedicationReminderItem reminder) {
+    _medicationListenTimeoutTimer?.cancel();
+    _medicationListenTimeoutTimer = null;
+    _medicationSttErrorHandler = null;
+    ProactiveCareService.instance.markReminderDelivered(reminder.reminderId);
+    if (!mounted) return;
+    setState(() {
+      _isDeliveringMedicationVoiceFlow = false;
+      _awaitingVoiceConfirmationReminder = null;
+      _fallbackReminder = reminder;
+    });
+    Future.delayed(const Duration(milliseconds: 500), () {
+      if (mounted && !isSpeaking && !isListening && !isThinking) {
+        MedicationReminderService.instance.processNextPendingReminder();
+      }
+    });
+  }
+
+  void _completeMedicationVoiceFlow() {
+    _medicationListenTimeoutTimer?.cancel();
+    _medicationListenTimeoutTimer = null;
+    if (!mounted) return;
+    setState(() {
+      _isDeliveringMedicationVoiceFlow = false;
+      _awaitingVoiceConfirmationReminder = null;
+      _fallbackReminder = null;
+    });
+    Future.delayed(const Duration(milliseconds: 500), () {
+      if (mounted && !isSpeaking && !isListening && !isThinking) {
+        MedicationReminderService.instance.processNextPendingReminder();
+      }
+    });
+  }
+
+  Future<void> _startMedicationVoiceListening(
+    MedicationReminderItem reminder,
+  ) async {
+    if (!mounted || !_isForegroundReady) {
+      _finishMedicationVoiceFlowToFallback(reminder);
+      return;
+    }
+
+    if (isSpeaking) {
+      await stopSpeaking();
+    }
+
+    if (!speechEnabled || !speechToText.isAvailable) {
+      final ok = await initSpeech();
+      if (!ok || !mounted || !_isForegroundReady) {
+        debugPrint("[MedicationReminder] STT unavailable; enabling non-blocking fallback");
+        _finishMedicationVoiceFlowToFallback(reminder);
+        return;
+      }
+    }
+
+    try {
+      if (speechToText.isListening) {
+        await speechToText.cancel();
+      }
+    } catch (_) {}
+
+    bool handledResult = false;
+    _medicationListenTimeoutTimer?.cancel();
+    _medicationListenTimeoutTimer = Timer(const Duration(seconds: 16), () async {
+      if (handledResult || !mounted) return;
+      handledResult = true;
+      _medicationSttErrorHandler = null;
+      try {
+        await speechToText.stop();
+      } catch (_) {}
+      if (mounted) setState(() => isListening = false);
+      await _handleMedicationVoiceTranscript(
+        reminder,
+        messageController.text.trim(),
+        timedOut: true,
+      );
+    });
+
+    _medicationSttErrorHandler = (errMsg) async {
+      if (handledResult || !mounted) return;
+      handledResult = true;
+      _medicationListenTimeoutTimer?.cancel();
+      _medicationSttErrorHandler = null;
+      await _handleMedicationVoiceTranscript(
+        reminder,
+        messageController.text.trim(),
+        timedOut: true,
+      );
+    };
+
+    try {
+      if (mounted) {
+        setState(() {
+          isListening = true;
+        });
+      }
+      messageController.clear();
+
+      final options = stt.SpeechListenOptions(
+        listenMode: kIsWeb ? stt.ListenMode.confirmation : stt.ListenMode.dictation,
+        pauseFor: const Duration(seconds: 3),
+        listenFor: const Duration(seconds: 15),
+        partialResults: true,
+        localeId: speechLocaleId,
+        cancelOnError: true,
+      );
+
+      await speechToText.listen(
+        onResult: (result) async {
+          if (!mounted || handledResult) return;
+          setState(() {
+            messageController.text = result.recognizedWords;
+          });
+          if (result.finalResult) {
+            handledResult = true;
+            _medicationListenTimeoutTimer?.cancel();
+            _medicationSttErrorHandler = null;
+            try {
+              await speechToText.stop();
+            } catch (_) {}
+            if (mounted) setState(() => isListening = false);
+            await _handleMedicationVoiceTranscript(
+              reminder,
+              result.recognizedWords.trim(),
+            );
+          }
+        },
+        listenOptions: options,
+      );
+    } catch (e) {
+      debugPrint("[MedicationReminder] Automatic STT listen failed: $e");
+      if (!handledResult) {
+        handledResult = true;
+        _medicationListenTimeoutTimer?.cancel();
+        _medicationSttErrorHandler = null;
+        if (mounted) setState(() => isListening = false);
+        _finishMedicationVoiceFlowToFallback(reminder);
+      }
+    }
+  }
+
+  Future<void> _handleMedicationVoiceTranscript(
+    MedicationReminderItem reminder,
+    String transcript, {
+    bool timedOut = false,
+  }) async {
+    _medicationListenTimeoutTimer?.cancel();
+    if (!mounted) return;
+
+    // 1. Silence / empty response: NEVER assume medication was taken!
+    if (transcript.isEmpty) {
+      debugPrint(
+          "[MedicationReminder] Empty/silent response for ${reminder.medicineName} (timedOut: $timedOut); leaving unacknowledged.");
+      if (mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          const SnackBar(
+            backgroundColor: Color(0xFF4D8F80),
+            duration: Duration(seconds: 4),
+            content: Text(
+              "പ്രതികരണം കേൾക്കാൻ കഴിഞ്ഞില്ല. മരുന്ന് കഴിച്ചോ എന്ന് പറയാൻ താഴെ മൈക്കിൽ തൊടാം.",
+              style: TextStyle(fontSize: 15),
+            ),
+          ),
+        );
+      }
+      _finishMedicationVoiceFlowToFallback(reminder);
+      return;
+    }
+
+    messageController.clear();
+
+    // 2. Check local rule-based Malayalam intent + snooze duration first
+    final proactiveAck = await ProactiveCareService.instance.processSpeechInput(
+      elderId: elderId,
+      userSpeech: transcript,
+      explicitReminder: reminder,
+      token: token,
+      baseUrl: baseUrl,
+    );
+
+    if (proactiveAck != null) {
+      final userMsg = ChatMessage(
+        elderId: elderId,
+        sessionId: sessionId,
+        text: transcript,
+        isUser: true,
+        timestamp: DateTime.now(),
+        syncStatus: 'pending',
+        interactionSource: 'voice',
+      );
+      await LocalStorageService.saveChatMessage(
+        id: userMsg.id,
+        elderId: elderId,
+        sessionId: sessionId,
+        role: 'user',
+        text: userMsg.text,
+        timestamp: userMsg.timestamp,
+        metadata: const {
+          'interaction_type': 'system_initiated',
+          'interaction_source': 'voice',
+        },
+        syncStatus: 'pending',
+      );
+
+      final replyText = proactiveAck['response']?.toString() ??
+          "ശരി, ഞാൻ കുറിച്ചു വെച്ചിട്ടുണ്ട്.";
+      final botMsg = ChatMessage(
+        elderId: elderId,
+        sessionId: sessionId,
+        text: replyText,
+        isUser: false,
+        timestamp: DateTime.now(),
+        syncStatus: 'synced',
+        interactionSource: 'proactive_reminder',
+      );
+      await LocalStorageService.saveChatMessage(
+        id: botMsg.id,
+        elderId: elderId,
+        sessionId: sessionId,
+        role: 'assistant',
+        text: replyText,
+        timestamp: botMsg.timestamp,
+        metadata: const {
+          'interaction_type': 'system_initiated',
+          'interaction_source': 'proactive_reminder',
+        },
+        syncStatus: 'synced',
+      );
+
+      if (mounted) {
+        setState(() {
+          messages.add(userMsg);
+          messages.add(botMsg);
+        });
+        scrollToBottom();
+        await playSpeech(replyText, waitForCompletion: true);
+      }
+      _completeMedicationVoiceFlow();
+      return;
+    }
+
+    // 3. Ambiguous / unclear or ordinary conversation:
+    // Reuse existing backend LLM disambiguation via /chat when online,
+    // or ask elder to repeat once if unclear without assuming 'taken'.
+    if (token.isNotEmpty) {
+      await sendMessage(
+        explicitText: transcript,
+        interactionSource: 'voice',
+        pendingReminder: reminder,
+      );
+      if (!mounted) return;
+
+      // Check if /chat resolved the reminder or marked it ambiguous
+      final updatedHist =
+          await LocalStorageService.getReminderHistoryItem(reminder.reminderId);
+      final isStillUnack = updatedHist == null ||
+          updatedHist['adherence_status'] == 'not_acknowledged';
+      if (!isStillUnack) {
+        _completeMedicationVoiceFlow();
+        return;
+      }
+    }
+
+    // Ask elder to repeat once if unclear, otherwise fall back non-blockingly
+    if (_medicationClarificationAttempts < 1 && _isForegroundReady) {
+      _medicationClarificationAttempts++;
+      const repeatPrompt =
+          "ക്ഷമിക്കണം, എനിക്ക് വ്യക്തമായി മനസ്സിലായില്ല. മരുന്ന് കഴിച്ചോ, കഴിച്ചില്ലേ, അതോ പിന്നീട് ഓർമ്മിപ്പിക്കണോ എന്ന് ഒരിക്കൽ കൂടി പറയാമോ?";
+      await _speakReminderPrompt(repeatPrompt, waitForCompletion: true);
+      if (mounted && _isForegroundReady) {
+        await _startMedicationVoiceListening(reminder);
+        return;
+      }
+    }
+
+    _finishMedicationVoiceFlowToFallback(reminder);
+  }
+
+  Future<void> _handleMedicationResponse(
+    MedicationReminderItem reminder,
+    String response, {
+    int? snoozeMinutes,
+  }) async {
     ProactiveCareService.instance.clearActiveReminder();
     await MedicationReminderService.instance.recordAdherenceResponse(
       elderId: elderId,
       item: reminder,
       response: response,
+      snoozeMinutes: snoozeMinutes,
       token: token,
       baseUrl: baseUrl,
     );
 
     if (response == 'taken') {
       const confirmationSpeech = "മിടുക്കൻ! മരുന്ന് കഴിച്ച വിവരം ഞാൻ കുറിച്ചു വെച്ചിട്ടുണ്ട്.";
-      await playSpeech(confirmationSpeech);
+      await playSpeech(confirmationSpeech, waitForCompletion: true);
       if (mounted) {
         ScaffoldMessenger.of(context).showSnackBar(
           SnackBar(
@@ -804,9 +1227,10 @@ class _ElderCareHomeState extends State<ElderCareHome>
           ),
         );
       }
-    } else if (response == 'snoozed') {
-      const snoozeSpeech = "ശരി, ഞാൻ 10 മിനിറ്റ് കഴിഞ്ഞ് വീണ്ടും ഓർമ്മിപ്പിക്കാം.";
-      await playSpeech(snoozeSpeech);
+    } else if (response == 'snoozed' || response == 'remind_later') {
+      final mins = snoozeMinutes ?? MedicationReminderService.defaultSnoozeMinutes;
+      final snoozeSpeech = "ശരി, ഞാൻ $mins മിനിറ്റ് കഴിഞ്ഞ് വീണ്ടും ഓർമ്മിപ്പിക്കാം.";
+      await playSpeech(snoozeSpeech, waitForCompletion: true);
       if (mounted) {
         ScaffoldMessenger.of(context).showSnackBar(
           SnackBar(
@@ -817,7 +1241,7 @@ class _ElderCareHomeState extends State<ElderCareHome>
                 const SizedBox(width: 10),
                 Expanded(
                   child: Text(
-                    "10 മിനിറ്റിനുള്ളിൽ വീണ്ടും ഓർമ്മിപ്പിക്കും.",
+                    "$mins മിനിറ്റിനുള്ളിൽ വീണ്ടും ഓർമ്മിപ്പിക്കും.",
                     style: const TextStyle(fontSize: 16, fontWeight: FontWeight.bold),
                   ),
                 ),
@@ -827,8 +1251,9 @@ class _ElderCareHomeState extends State<ElderCareHome>
         );
       }
     } else {
-      const skippedSpeech = "ശരി, ഞാൻ ഇത് കുറിച്ചു വെച്ചിട്ടുണ്ട്. എന്തെങ്കിലും അസ്വസ്ഥതകൾ ഉണ്ടെങ്കിൽ ഉടൻ പറയണേ.";
-      await playSpeech(skippedSpeech);
+      const skippedSpeech =
+          "ശരി, ഞാൻ ഇത് കുറിച്ചു വെച്ചിട്ടുണ്ട്. നിർദേശിച്ച അളവിൽ സമയമാകുമ്പോൾ കഴിക്കാൻ ശ്രദ്ധിക്കണേ. ഒരിക്കലും അധിക ഡോസ് കഴിക്കരുത്.";
+      await playSpeech(skippedSpeech, waitForCompletion: true);
       if (mounted) {
         ScaffoldMessenger.of(context).showSnackBar(
           SnackBar(
@@ -849,6 +1274,8 @@ class _ElderCareHomeState extends State<ElderCareHome>
         );
       }
     }
+
+    _completeMedicationVoiceFlow();
   }
 
   void _showMedicationsSheet() {
@@ -1354,6 +1781,10 @@ class _ElderCareHomeState extends State<ElderCareHome>
   // ==========================================================
 
   Future<void> setupAudioAndTTS() async {
+    if (widget.testPlaySpeechOverride != null) {
+      return;
+    }
+
     // 1. AudioPlayer listeners for backend TTS streaming with animation sync
     audioPlayer.onPlayerStateChanged.listen((state) {
       if (!mounted) return;
@@ -1374,6 +1805,9 @@ class _ElderCareHomeState extends State<ElderCareHome>
           speakingWaveController.stop();
           speakingWaveController.reset();
         }
+        if (state == PlayerState.completed || state == PlayerState.stopped) {
+          _completeActiveSpeech();
+        }
       }
     });
 
@@ -1384,10 +1818,16 @@ class _ElderCareHomeState extends State<ElderCareHome>
       }
       speakingWaveController.stop();
       speakingWaveController.reset();
+      _completeActiveSpeech();
 
       // Drain any pending medication reminders without interrupting
       Future.delayed(const Duration(milliseconds: 350), () {
-        if (mounted && !isSpeaking && !isListening && !isThinking) {
+        if (mounted &&
+            !isSpeaking &&
+            !isListening &&
+            !isThinking &&
+            !_isDeliveringMedicationVoiceFlow &&
+            _awaitingVoiceConfirmationReminder == null) {
           MedicationReminderService.instance.processNextPendingReminder();
         }
       });
@@ -1418,10 +1858,16 @@ class _ElderCareHomeState extends State<ElderCareHome>
         setState(() => isSpeaking = false);
         speakingWaveController.stop();
         speakingWaveController.reset();
+        _completeActiveSpeech();
 
         // Drain any pending medication reminders without interrupting
         Future.delayed(const Duration(milliseconds: 350), () {
-          if (mounted && !isSpeaking && !isListening && !isThinking) {
+          if (mounted &&
+              !isSpeaking &&
+              !isListening &&
+              !isThinking &&
+              !_isDeliveringMedicationVoiceFlow &&
+              _awaitingVoiceConfirmationReminder == null) {
             MedicationReminderService.instance.processNextPendingReminder();
           }
         });
@@ -1432,6 +1878,7 @@ class _ElderCareHomeState extends State<ElderCareHome>
         setState(() => isSpeaking = false);
         speakingWaveController.stop();
         speakingWaveController.reset();
+        _completeActiveSpeech();
       });
 
       flutterTts.setErrorHandler((msg) {
@@ -1440,6 +1887,7 @@ class _ElderCareHomeState extends State<ElderCareHome>
         setState(() => isSpeaking = false);
         speakingWaveController.stop();
         speakingWaveController.reset();
+        _completeActiveSpeech();
       });
     } catch (e) {
       debugPrint("TTS setup exception: $e");
@@ -1523,7 +1971,11 @@ class _ElderCareHomeState extends State<ElderCareHome>
           debugPrint('[STT] Error event: ${errorNotification.errorMsg} (permanent: ${errorNotification.permanent})');
           if (mounted) {
             setState(() => isListening = false);
-            _handleSpeechError(errorNotification.errorMsg);
+            if (_medicationSttErrorHandler != null) {
+              _medicationSttErrorHandler!(errorNotification.errorMsg);
+            } else {
+              _handleSpeechError(errorNotification.errorMsg);
+            }
           }
         },
         onStatus: (status) {
@@ -1535,7 +1987,11 @@ class _ElderCareHomeState extends State<ElderCareHome>
           } else if (status == 'done' || status == 'notListening' || status == 'doneNoResult') {
             if (mounted && isListening) {
               setState(() => isListening = false);
-              _finishVoiceInputAndSend();
+              if (_medicationSttErrorHandler != null) {
+                _medicationSttErrorHandler!(status);
+              } else {
+                _finishVoiceInputAndSend();
+              }
             }
           }
         },
@@ -1714,7 +2170,7 @@ class _ElderCareHomeState extends State<ElderCareHome>
 
   // Safe submission of voice input that prevents duplicate sends
   void _finishVoiceInputAndSend() {
-    if (isSubmittingVoice) return;
+    if (isSubmittingVoice || _isDeliveringMedicationVoiceFlow) return;
     final text = messageController.text.trim();
     if (text.isNotEmpty && !isThinking) {
       isSubmittingVoice = true;
@@ -1897,7 +2353,7 @@ class _ElderCareHomeState extends State<ElderCareHome>
 
       await speechToText.listen(
         onResult: (result) {
-          if (!mounted) return;
+          if (!mounted || !isListening) return;
           setState(() {
             messageController.text = result.recognizedWords;
           });
@@ -1946,6 +2402,7 @@ class _ElderCareHomeState extends State<ElderCareHome>
 
   @override
   void didChangeAppLifecycleState(AppLifecycleState state) {
+    _isAppInForeground = (state == AppLifecycleState.resumed);
     if (state == AppLifecycleState.detached) {
       _endCurrentSession(status: 'completed');
     }
@@ -1953,11 +2410,13 @@ class _ElderCareHomeState extends State<ElderCareHome>
 
   Future<void> sendMessage({
     ChatMessage? retryMsg,
+    String? explicitText,
     String interactionSource = 'text',
+    MedicationReminderItem? pendingReminder,
   }) async {
     if (isThinking) return;
 
-    if (retryMsg == null && _selectedImageBytes != null) {
+    if (retryMsg == null && explicitText == null && _selectedImageBytes != null) {
       if (isListening) {
         await speechToText.stop();
         setState(() => isListening = false);
@@ -1978,7 +2437,7 @@ class _ElderCareHomeState extends State<ElderCareHome>
 
     final text = retryMsg != null
         ? retryMsg.text
-        : messageController.text.trim();
+        : (explicitText?.trim() ?? messageController.text.trim());
     if (text.isEmpty) return;
 
     if (retryMsg == null) {
@@ -2055,50 +2514,55 @@ class _ElderCareHomeState extends State<ElderCareHome>
       });
     }
 
-    // Check if user input is an adherence acknowledgement to an active/due medication reminder
-    final proactiveAck = await ProactiveCareService.instance.processSpeechInput(
-      elderId: elderId,
-      userSpeech: text,
-      token: token,
-      baseUrl: baseUrl,
-    );
-
-    if (proactiveAck != null) {
-      final replyText = proactiveAck['response']?.toString() ?? "ശരി, ഞാൻ കുറിച്ചു വെച്ചിട്ടുണ്ട്.";
-      const proactiveMeta = {
-        'interaction_type': 'system_initiated',
-        'interaction_source': 'proactive_reminder',
-      };
-      final assistantMsg = ChatMessage(
-        elderId: elderId,
-        sessionId: sessionId,
-        text: replyText,
-        isUser: false,
-        timestamp: DateTime.now(),
-        syncStatus: 'synced',
-      );
-      await LocalStorageService.saveChatMessage(
-        id: assistantMsg.id,
-        elderId: elderId,
-        sessionId: sessionId,
-        role: 'assistant',
-        text: replyText,
-        timestamp: assistantMsg.timestamp,
-        metadata: proactiveMeta,
-        syncStatus: 'synced',
-      );
-      if (mounted) {
-        setState(() {
-          messages.add(assistantMsg);
-          isThinking = false;
-        });
-        scrollToBottom();
-        await playSpeech(replyText);
-      }
-      return;
-    }
-
     try {
+      // Check if user input is an adherence acknowledgement to an active/due medication reminder
+      final activeOrFallbackReminder = pendingReminder ??
+          ProactiveCareService.instance.activeReminder ??
+          _fallbackReminder;
+      final proactiveAck = await ProactiveCareService.instance.processSpeechInput(
+        elderId: elderId,
+        userSpeech: text,
+        explicitReminder: activeOrFallbackReminder,
+        token: token,
+        baseUrl: baseUrl,
+      );
+
+      if (proactiveAck != null) {
+        final replyText = proactiveAck['response']?.toString() ?? "ശരി, ഞാൻ കുറിച്ചു വെച്ചിട്ടുണ്ട്.";
+        const proactiveMeta = {
+          'interaction_type': 'system_initiated',
+          'interaction_source': 'proactive_reminder',
+        };
+        final assistantMsg = ChatMessage(
+          elderId: elderId,
+          sessionId: sessionId,
+          text: replyText,
+          isUser: false,
+          timestamp: DateTime.now(),
+          syncStatus: 'synced',
+        );
+        await LocalStorageService.saveChatMessage(
+          id: assistantMsg.id,
+          elderId: elderId,
+          sessionId: sessionId,
+          role: 'assistant',
+          text: replyText,
+          timestamp: assistantMsg.timestamp,
+          metadata: proactiveMeta,
+          syncStatus: 'synced',
+        );
+        if (mounted) {
+          setState(() {
+            messages.add(assistantMsg);
+            isThinking = false;
+            _fallbackReminder = null;
+          });
+          scrollToBottom();
+          await playSpeech(replyText, waitForCompletion: true);
+        }
+        return;
+      }
+
       // 2. Strict conversation context for Gemini: current elder & session only
       final matching = messages
           .where((m) => m.elderId == elderId && m.sessionId == sessionId && m.id != userMsg.id)
@@ -2125,6 +2589,8 @@ class _ElderCareHomeState extends State<ElderCareHome>
           "message_id": userMsg.id,
           "interaction_type": initialType,
           "interaction_source": effectiveSource,
+          if (activeOrFallbackReminder != null)
+            "pending_reminder_id": activeOrFallbackReminder.reminderId,
         }),
       ).timeout(const Duration(seconds: 35));
 
@@ -2189,8 +2655,93 @@ class _ElderCareHomeState extends State<ElderCareHome>
           // Sync any previously queued offline records
           _triggerBackgroundSync();
 
+          // If backend LLM disambiguation resolved an active reminder, sync local state & clear fallback
+          final remAction = data["reminder_action"];
+          if (remAction is Map && activeOrFallbackReminder != null) {
+            final actStatus = remAction["status"]?.toString();
+            if (actStatus == 'taken' ||
+                actStatus == 'not_taken' ||
+                actStatus == 'remind_later') {
+              final actSnooze = (remAction["snooze_minutes"] as num?)?.toInt();
+              await MedicationReminderService.instance.recordAdherenceResponse(
+                elderId: elderId,
+                item: activeOrFallbackReminder,
+                response: actStatus!,
+                snoozeMinutes: actSnooze,
+              );
+              ProactiveCareService.instance.clearActiveReminder();
+              if (mounted) {
+                setState(() {
+                  _fallbackReminder = null;
+                });
+              }
+            }
+          }
+
           // Speak the response using the synchronized TTS engine
-          await playSpeech(reply, audioUrl: audioUrl);
+          await playSpeech(reply, audioUrl: audioUrl, waitForCompletion: true);
+
+          // Deliver any follow-up medication reminder queued during the exchange
+          final followUps = data["follow_up_messages"] as List<dynamic>? ?? [];
+          for (final item in followUps) {
+            if (item is! Map) continue;
+            final fText = _sanitizeResponseText(item["text"]?.toString() ?? "");
+            if (fText.isEmpty) continue;
+            final fAudio = item["audio_url"]?.toString();
+            final fMsgId = item["message_id"]?.toString() ??
+                'msg_${elderId}_${DateTime.now().millisecondsSinceEpoch}_r';
+            final fMsg = ChatMessage(
+              id: fMsgId,
+              elderId: elderId,
+              sessionId: sessionId,
+              text: fText,
+              isUser: false,
+              audioUrl: fAudio,
+              timestamp: DateTime.now(),
+              syncStatus: 'synced',
+              interactionSource: 'proactive_reminder',
+            );
+            await LocalStorageService.saveChatMessage(
+              id: fMsg.id,
+              elderId: fMsg.elderId,
+              sessionId: fMsg.sessionId,
+              role: 'assistant',
+              text: fMsg.text,
+              audioUrl: fMsg.audioUrl,
+              timestamp: fMsg.timestamp,
+              metadata: const {
+                'interaction_type': 'system_initiated',
+                'interaction_source': 'proactive_reminder',
+              },
+              syncStatus: 'synced',
+            );
+            MedicationReminderItem? followUpRemItem;
+            if (item["type"] == "medication_reminder") {
+              followUpRemItem = MedicationReminderItem(
+                reminderId: item["reminder_id"]?.toString(),
+                userId: elderId,
+                medicineName: item["medicine_name"]?.toString() ?? 'മരുന്ന്',
+                dosage: item["dosage"]?.toString() ?? '',
+                reminderMessage: fText,
+                deliveryStatus: 'delivered',
+              );
+              ProactiveCareService.instance.setActiveReminder(followUpRemItem);
+            }
+            if (mounted) {
+              setState(() {
+                messages.add(fMsg);
+              });
+              scrollToBottom();
+              await playSpeech(fText, audioUrl: fAudio, waitForCompletion: true);
+              if (followUpRemItem != null && mounted && _isForegroundReady) {
+                ProactiveCareService.instance.markReminderDelivered(followUpRemItem.reminderId);
+                _isDeliveringMedicationVoiceFlow = true;
+                _awaitingVoiceConfirmationReminder = followUpRemItem;
+                _medicationClarificationAttempts = 0;
+                await _startMedicationVoiceListening(followUpRemItem);
+              }
+            }
+          }
         }
       } else {
         _handleChatNetworkFailure(userMsg);
@@ -2227,7 +2778,11 @@ class _ElderCareHomeState extends State<ElderCareHome>
     return sanitized.isNotEmpty ? sanitized : text;
   }
 
-  Future<void> playSpeech(String text, {String? audioUrl}) async {
+  Future<void> playSpeech(
+    String text, {
+    String? audioUrl,
+    bool waitForCompletion = false,
+  }) async {
     final cleanText = _sanitizeResponseText(text)
         .replaceAll(RegExp(r'[*_#`~>\[\]\(\)\{\}\\"\/]'), '')
         .replaceAll(RegExp(r'\s+'), ' ')
@@ -2236,6 +2791,17 @@ class _ElderCareHomeState extends State<ElderCareHome>
     if (cleanText.isEmpty) return;
 
     final thisToken = ++_speechToken;
+    if (widget.testPlaySpeechOverride != null) {
+      await widget.testPlaySpeechOverride!(
+        cleanText,
+        audioUrl: audioUrl,
+        waitForCompletion: waitForCompletion,
+      );
+      return;
+    }
+    _completeActiveSpeech();
+    final speechCompleter = Completer<void>();
+    _activeSpeechCompleter = speechCompleter;
     debugPrint("[MedicationReminder] playSpeech started (token: $thisToken): $cleanText");
 
     // Safely stop any ongoing speech synthesis
@@ -2244,7 +2810,10 @@ class _ElderCareHomeState extends State<ElderCareHome>
     } catch (_) {}
 
     // If another speech action started, bail out cleanly
-    if (_speechToken != thisToken) return;
+    if (_speechToken != thisToken) {
+      if (!speechCompleter.isCompleted) speechCompleter.complete();
+      return;
+    }
 
     bool streamStarted = false;
 
@@ -2259,7 +2828,10 @@ class _ElderCareHomeState extends State<ElderCareHome>
         streamUrl = '$baseUrl/api/tts?text=${Uri.encodeComponent(cleanText)}';
       }
 
-      if (_speechToken != thisToken) return;
+      if (_speechToken != thisToken) {
+        if (!speechCompleter.isCompleted) speechCompleter.complete();
+        return;
+      }
 
       try {
         await audioPlayer.setVolume(1.0);
@@ -2273,7 +2845,10 @@ class _ElderCareHomeState extends State<ElderCareHome>
     } catch (e) {
       debugPrint("[MedicationReminder] AudioPlayer stream playback failed: $e. Checking fallback.");
       // Only abort if user triggered a NEW speech request
-      if (_speechToken != thisToken) return;
+      if (_speechToken != thisToken) {
+        if (!speechCompleter.isCompleted) speechCompleter.complete();
+        return;
+      }
       streamStarted = false;
     }
 
@@ -2291,6 +2866,15 @@ class _ElderCareHomeState extends State<ElderCareHome>
           speakingWaveController.stop();
           speakingWaveController.reset();
         }
+        if (!speechCompleter.isCompleted) speechCompleter.complete();
+      }
+    }
+
+    if (waitForCompletion && !speechCompleter.isCompleted) {
+      try {
+        await speechCompleter.future.timeout(const Duration(seconds: 25));
+      } catch (_) {
+        if (!speechCompleter.isCompleted) speechCompleter.complete();
       }
     }
   }
@@ -2301,6 +2885,7 @@ class _ElderCareHomeState extends State<ElderCareHome>
 
   Future<void> stopSpeaking() async {
     _speechToken++; // Invalidate any pending or resolving play calls
+    _completeActiveSpeech();
     try {
       await audioPlayer.stop();
     } catch (_) {}
@@ -2316,7 +2901,12 @@ class _ElderCareHomeState extends State<ElderCareHome>
       speakingWaveController.reset();
 
       Future.delayed(const Duration(milliseconds: 350), () {
-        if (mounted && !isSpeaking && !isListening && !isThinking) {
+        if (mounted &&
+            !isSpeaking &&
+            !isListening &&
+            !isThinking &&
+            !_isDeliveringMedicationVoiceFlow &&
+            _awaitingVoiceConfirmationReminder == null) {
           MedicationReminderService.instance.processNextPendingReminder();
         }
       });
@@ -2566,15 +3156,24 @@ class _ElderCareHomeState extends State<ElderCareHome>
     WidgetsBinding.instance.removeObserver(this);
     _endCurrentSession(status: 'completed');
     _speechToken++;
+    _completeActiveSpeech();
+    _medicationListenTimeoutTimer?.cancel();
     _reminderSubscription?.cancel();
+    ProactiveCareService.instance.stopBackendCheckinPolling();
     MedicationReminderService.instance.stopEvaluator();
     robotController.dispose();
     speakingWaveController.dispose();
     messageController.dispose();
     scrollController.dispose();
-    audioPlayer.dispose();
-    flutterTts.stop();
-    speechToText.stop();
+    try {
+      _audioPlayer?.dispose();
+    } catch (_) {}
+    try {
+      flutterTts.stop().catchError((_) {});
+    } catch (_) {}
+    try {
+      speechToText.stop().catchError((_) {});
+    } catch (_) {}
     super.dispose();
   }
 
@@ -3141,6 +3740,75 @@ class _ElderCareHomeState extends State<ElderCareHome>
                           ),
                         ),
                       ],
+                    ],
+                  ),
+                ),
+              ),
+
+            if (_fallbackReminder != null)
+              Padding(
+                padding: const EdgeInsets.symmetric(horizontal: 20, vertical: 6),
+                child: Container(
+                  key: const Key('medication_voice_fallback_banner'),
+                  padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 10),
+                  decoration: BoxDecoration(
+                    color: const Color(0xFFE8F5E9),
+                    borderRadius: BorderRadius.circular(16),
+                    border: Border.all(color: const Color(0xFF81C784)),
+                  ),
+                  child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    mainAxisSize: MainAxisSize.min,
+                    children: [
+                      Row(
+                        children: [
+                          const Icon(Icons.medication_rounded, color: Color(0xFF2E7D32), size: 22),
+                          const SizedBox(width: 8),
+                          Expanded(
+                            child: Text(
+                              "${_fallbackReminder!.medicineName} (${_fallbackReminder!.dosage}) - കഴിച്ചോ?",
+                              style: const TextStyle(
+                                fontSize: 14,
+                                fontWeight: FontWeight.bold,
+                                color: Color(0xFF1B5E20),
+                              ),
+                            ),
+                          ),
+                          IconButton(
+                            icon: const Icon(Icons.close, size: 18, color: Color(0xFF2E7D32)),
+                            tooltip: "അടയ്ക്കുക",
+                            padding: EdgeInsets.zero,
+                            constraints: const BoxConstraints(),
+                            onPressed: () {
+                              setState(() => _fallbackReminder = null);
+                            },
+                          ),
+                        ],
+                      ),
+                      const SizedBox(height: 6),
+                      Wrap(
+                        spacing: 8,
+                        runSpacing: 6,
+                        children: [
+                          ActionChip(
+                            avatar: const Icon(Icons.mic, size: 16, color: Color(0xFF00796B)),
+                            label: const Text("ശബ്ദത്തിൽ പറയൂ"),
+                            onPressed: toggleListening,
+                          ),
+                          ActionChip(
+                            label: const Text("കഴിച്ചു"),
+                            onPressed: () => _handleMedicationResponse(_fallbackReminder!, 'taken'),
+                          ),
+                          ActionChip(
+                            label: const Text("പിന്നീട്"),
+                            onPressed: () => _handleMedicationResponse(_fallbackReminder!, 'remind_later'),
+                          ),
+                          ActionChip(
+                            label: const Text("കഴിച്ചില്ല"),
+                            onPressed: () => _handleMedicationResponse(_fallbackReminder!, 'not_taken'),
+                          ),
+                        ],
+                      ),
                     ],
                   ),
                 ),

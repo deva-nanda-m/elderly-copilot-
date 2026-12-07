@@ -682,3 +682,92 @@ def evaluate_interaction_query(
         current_medicines=clean_current,
         interactions=[],
     )
+
+
+def is_current_medicines_pair_query(query_text: str) -> bool:
+    """Returns True if the query asks about interactions among the elder's own current medicines."""
+    q_lower = (query_text or "").lower()
+    return any(
+        kw in q_lower
+        for kw in (
+            "തമ്മിൽ",
+            "between my medicines",
+            "between my medications",
+            "between these medicines",
+            "each other",
+            "among my medicines",
+            "my current medicines",
+            "കഴിക്കുന്ന മരുന്നുകൾ",
+            "നിലവിലെ മരുന്നുകൾ",
+        )
+    )
+
+
+def evaluate_current_medicines_interactions(
+    existing_medicines: Optional[List[str]],
+    meds_available: bool = True,
+    db_path: Optional[Path] = None,
+) -> DDICheckResult:
+    """
+    Checks pairwise drug-drug interactions across the elder's own active prescribed medicines.
+    Reuses `check_interactions` and `get_known_ddi_drugs` without duplicating DB queries.
+    """
+    if not meds_available or existing_medicines is None:
+        return DDICheckResult(
+            status="meds_unavailable",
+            queried_medicine="__CURRENT_MEDS__",
+            error="Elder current medication list is unavailable.",
+        )
+
+    clean_current = [str(m).strip() for m in existing_medicines if m and str(m).strip()]
+    try:
+        get_known_ddi_drugs(db_path)
+    except DDIDatabaseError as exc:
+        return DDICheckResult(
+            status="db_error",
+            queried_medicine="__CURRENT_MEDS__",
+            current_medicines=clean_current,
+            error=str(exc),
+        )
+
+    if not clean_current:
+        return DDICheckResult(
+            status="no_current_meds",
+            queried_medicine="__CURRENT_MEDS__",
+            current_medicines=[],
+        )
+
+    all_matches: List[Dict[str, Any]] = []
+    seen_pairs: Set[Tuple[str, str]] = set()
+    try:
+        for idx, med_a in enumerate(clean_current):
+            others = clean_current[idx + 1 :]
+            if not others:
+                continue
+            for m in check_interactions(med_a, others, db_path=db_path):
+                pair = tuple(
+                    sorted([
+                        normalize_medicine_name(str(m.get("queried_medicine") or "")),
+                        normalize_medicine_name(str(m.get("matched_current_medicine") or "")),
+                    ])
+                )
+                if pair in seen_pairs:
+                    continue
+                seen_pairs.add(pair)
+                all_matches.append(m)
+    except DDIDatabaseError as exc:
+        return DDICheckResult(
+            status="db_error",
+            queried_medicine="__CURRENT_MEDS__",
+            current_medicines=clean_current,
+            error=str(exc),
+        )
+
+    all_matches.sort(key=lambda item: SEVERITY_ORDER.get((item.get("severity") or "").lower(), 99))
+
+    return DDICheckResult(
+        status="interaction_found" if all_matches else "no_interaction",
+        queried_medicine="__CURRENT_MEDS__",
+        current_medicines=clean_current,
+        interactions=all_matches,
+    )

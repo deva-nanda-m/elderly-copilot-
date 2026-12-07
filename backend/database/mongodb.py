@@ -41,6 +41,8 @@ from .schemas import (
     EmergencyAlert,
     EmergencyAlertStatus,
     EmergencyLocation,
+    SosDeviceInDB,
+    SosDeviceInfo,
 )
 
 logger = logging.getLogger(__name__)
@@ -180,9 +182,47 @@ class CentralDatabase:
                     pain_level INTEGER,
                     notes TEXT,
                     recorded_at TEXT NOT NULL,
+                    bp_systolic INTEGER,
+                    bp_diastolic INTEGER,
+                    blood_sugar REAL,
+                    blood_sugar_context TEXT,
+                    water_intake_glasses REAL,
+                    water_intake_ml INTEGER,
+                    sleep_hours REAL,
+                    activity_steps INTEGER,
+                    activity_summary TEXT,
+                    meal_info TEXT,
+                    source TEXT DEFAULT 'caregiver',
+                    source_message_id TEXT,
+                    entry_hash TEXT,
+                    confidence REAL,
+                    updated_at TEXT,
                     FOREIGN KEY (elder_id) REFERENCES elders(elder_id)
                 );
             """)
+            for col, col_type in [
+                ("bp_systolic", "INTEGER"),
+                ("bp_diastolic", "INTEGER"),
+                ("blood_sugar", "REAL"),
+                ("blood_sugar_context", "TEXT"),
+                ("water_intake_glasses", "REAL"),
+                ("water_intake_ml", "INTEGER"),
+                ("sleep_hours", "REAL"),
+                ("activity_steps", "INTEGER"),
+                ("activity_summary", "TEXT"),
+                ("meal_info", "TEXT"),
+                ("source", "TEXT DEFAULT 'caregiver'"),
+                ("source_message_id", "TEXT"),
+                ("entry_hash", "TEXT"),
+                ("confidence", "REAL"),
+                ("updated_at", "TEXT"),
+            ]:
+                try:
+                    conn.execute(f"ALTER TABLE health_diary ADD COLUMN {col} {col_type};")
+                except sqlite3.OperationalError:
+                    pass
+            conn.execute("CREATE INDEX IF NOT EXISTS idx_health_diary_elder_date ON health_diary(elder_id, date);")
+            conn.execute("CREATE INDEX IF NOT EXISTS idx_health_diary_source_msg ON health_diary(elder_id, source_message_id);")
             conn.execute("""
                 CREATE TABLE IF NOT EXISTS sync_audit (
                     operation_id TEXT PRIMARY KEY,
@@ -255,6 +295,23 @@ class CentralDatabase:
             conn.execute("CREATE INDEX IF NOT EXISTS idx_emergency_alerts_elder ON emergency_alerts(elder_id, status);")
             conn.execute("CREATE INDEX IF NOT EXISTS idx_emergency_alerts_status ON emergency_alerts(status);")
             conn.execute("""
+                CREATE TABLE IF NOT EXISTS sos_devices (
+                    device_id TEXT PRIMARY KEY,
+                    elder_id TEXT NOT NULL,
+                    device_name TEXT NOT NULL,
+                    token_hash TEXT UNIQUE NOT NULL,
+                    token_prefix TEXT NOT NULL,
+                    is_active INTEGER NOT NULL DEFAULT 1,
+                    created_by TEXT NOT NULL,
+                    created_at TEXT NOT NULL,
+                    last_used_at TEXT,
+                    revoked_at TEXT,
+                    FOREIGN KEY (elder_id) REFERENCES elders(elder_id)
+                );
+            """)
+            conn.execute("CREATE INDEX IF NOT EXISTS idx_sos_devices_elder ON sos_devices(elder_id, is_active);")
+            conn.execute("CREATE INDEX IF NOT EXISTS idx_sos_devices_token_hash ON sos_devices(token_hash);")
+            conn.execute("""
                 CREATE TABLE IF NOT EXISTS medication_reminder_history (
                     reminder_id TEXT PRIMARY KEY,
                     user_id TEXT NOT NULL,
@@ -267,11 +324,29 @@ class CentralDatabase:
                     reminder_message TEXT NOT NULL,
                     delivery_status TEXT NOT NULL DEFAULT 'pending',
                     adherence_status TEXT NOT NULL DEFAULT 'not_acknowledged',
+                    scheduled_time TEXT,
+                    snooze_count INTEGER NOT NULL DEFAULT 0,
+                    snooze_minutes INTEGER,
+                    snooze_until TEXT,
+                    parent_reminder_id TEXT,
+                    medicines_json TEXT,
                     created_at TEXT NOT NULL,
                     updated_at TEXT NOT NULL,
                     FOREIGN KEY (user_id) REFERENCES elders(elder_id)
                 );
             """)
+            for col, col_type in [
+                ("scheduled_time", "TEXT"),
+                ("snooze_count", "INTEGER NOT NULL DEFAULT 0"),
+                ("snooze_minutes", "INTEGER"),
+                ("snooze_until", "TEXT"),
+                ("parent_reminder_id", "TEXT"),
+                ("medicines_json", "TEXT"),
+            ]:
+                try:
+                    conn.execute(f"ALTER TABLE medication_reminder_history ADD COLUMN {col} {col_type};")
+                except sqlite3.OperationalError:
+                    pass
             conn.execute("CREATE INDEX IF NOT EXISTS idx_rem_hist_user_time ON medication_reminder_history(user_id, scheduled_datetime);")
             conn.execute("""
                 CREATE TABLE IF NOT EXISTS interaction_sessions (
@@ -295,6 +370,28 @@ class CentralDatabase:
             """)
             conn.execute("CREATE INDEX IF NOT EXISTS idx_interaction_sessions_elder_time ON interaction_sessions(elder_id, start_time);")
             conn.execute("CREATE INDEX IF NOT EXISTS idx_interaction_sessions_status ON interaction_sessions(elder_id, status);")
+            conn.execute("""
+                CREATE TABLE IF NOT EXISTS care_checkins (
+                    id TEXT PRIMARY KEY,
+                    elder_id TEXT NOT NULL,
+                    session_id TEXT,
+                    checkin_type TEXT NOT NULL DEFAULT 'personalized_checkin',
+                    period_key TEXT UNIQUE,
+                    slot_index INTEGER,
+                    prompt_text TEXT NOT NULL,
+                    audio_url TEXT,
+                    elder_response TEXT,
+                    status TEXT NOT NULL DEFAULT 'awaiting_response',
+                    scheduled_for TEXT NOT NULL,
+                    initiated_at TEXT NOT NULL,
+                    delivered_to_client INTEGER NOT NULL DEFAULT 0,
+                    exchange_count INTEGER NOT NULL DEFAULT 0,
+                    completed_at TEXT,
+                    FOREIGN KEY (elder_id) REFERENCES elders(elder_id)
+                );
+            """)
+            conn.execute("CREATE INDEX IF NOT EXISTS idx_care_checkins_elder_time ON care_checkins(elder_id, initiated_at);")
+            conn.execute("CREATE INDEX IF NOT EXISTS idx_care_checkins_elder_status ON care_checkins(elder_id, status);")
             conn.commit()
 
     # ==========================================================================
@@ -570,6 +667,7 @@ class CentralDatabase:
             InteractionSource.TEXT.value,
             InteractionSource.OCR.value,
             InteractionSource.PROACTIVE_REMINDER.value,
+            InteractionSource.PROACTIVE_CHECKIN.value,
             InteractionSource.MIXED.value,
             InteractionSource.UNKNOWN.value,
         }
@@ -1384,6 +1482,12 @@ class CentralDatabase:
                             reminder_message=data.get("reminder_message", ""),
                             delivery_status=data.get("delivery_status", "pending"),
                             adherence_status=data.get("adherence_status", "not_acknowledged"),
+                            scheduled_time=data.get("scheduled_time"),
+                            snooze_count=int(data.get("snooze_count") or 0),
+                            snooze_minutes=data.get("snooze_minutes"),
+                            snooze_until=data.get("snooze_until"),
+                            parent_reminder_id=data.get("parent_reminder_id"),
+                            medicines_json=data.get("medicines_json"),
                             created_at=data.get("created_at", now_iso),
                             updated_at=now_iso,
                         )
@@ -1391,12 +1495,50 @@ class CentralDatabase:
 
                     elif op.action.value == "acknowledge_reminder":
                         data = op.data
-                        self.acknowledge_reminder_history(
+                        raw_status = str(data.get("adherence_status", "taken")).strip().lower()
+                        norm_status = (
+                            "taken"
+                            if raw_status == "taken"
+                            else ("postponed" if raw_status in ("postponed", "snoozed", "remind_later") else "not_taken")
+                        )
+                        acked = self.acknowledge_reminder_history(
                             reminder_id=op.entity_id,
-                            adherence_status=data.get("adherence_status", "taken"),
+                            adherence_status=norm_status,
                             ack_at=data.get("acknowledged_at", now_iso),
                             notes=data.get("notes"),
+                            snooze_minutes=data.get("snooze_minutes"),
+                            snooze_until=data.get("snooze_until"),
                         )
+                        if acked is None and data.get("medication_id"):
+                            fallback_item = MedicationReminderHistoryItem(
+                                reminder_id=op.entity_id,
+                                user_id=elder_id,
+                                medication_id=str(data.get("medication_id", "unknown")),
+                                medicine_name=str(data.get("medicine_name", "Medicine")),
+                                dosage=str(data.get("dosage", "")),
+                                scheduled_datetime=str(data.get("scheduled_datetime") or op.client_timestamp),
+                                notification_delivered_at=op.client_timestamp,
+                                acknowledged_at=data.get("acknowledged_at", now_iso),
+                                reminder_message=str(data.get("reminder_message", "")),
+                                delivery_status="delivered",
+                                adherence_status="not_acknowledged",
+                                scheduled_time=data.get("scheduled_time"),
+                                snooze_count=int(data.get("snooze_count") or 0),
+                                snooze_minutes=data.get("snooze_minutes"),
+                                snooze_until=data.get("snooze_until"),
+                                parent_reminder_id=data.get("parent_reminder_id"),
+                                created_at=op.client_timestamp,
+                                updated_at=now_iso,
+                            )
+                            self.save_reminder_history(fallback_item)
+                            self.acknowledge_reminder_history(
+                                reminder_id=op.entity_id,
+                                adherence_status=norm_status,
+                                ack_at=data.get("acknowledged_at", now_iso),
+                                notes=data.get("notes"),
+                                snooze_minutes=data.get("snooze_minutes"),
+                                snooze_until=data.get("snooze_until"),
+                            )
 
                     # 4. Audit log the processed operation
                     conn.execute("""
@@ -1573,6 +1715,13 @@ class CentralDatabase:
             ))
             conn.commit()
 
+    @staticmethod
+    def _row_to_health_diary(row: sqlite3.Row) -> HealthDiaryEntry:
+        d = dict(row)
+        if not d.get("source"):
+            d["source"] = "caregiver"
+        return HealthDiaryEntry(**d)
+
     def get_health_diary(self, elder_id: str, limit: int = 30) -> List[HealthDiaryEntry]:
         with sqlite3.connect(str(self.sqlite_path), timeout=15.0) as conn:
             conn.row_factory = sqlite3.Row
@@ -1582,22 +1731,200 @@ class CentralDatabase:
                 ORDER BY date DESC, recorded_at DESC
                 LIMIT ?
             """, (elder_id, limit))
-            res = []
-            for r in cursor.fetchall():
-                res.append(HealthDiaryEntry(**dict(r)))
-            return res
+            return [self._row_to_health_diary(r) for r in cursor.fetchall()]
 
-    def save_health_diary(self, entry: HealthDiaryEntry):
+    def get_health_diary_for_date(self, elder_id: str, date_str: str) -> List[HealthDiaryEntry]:
+        with sqlite3.connect(str(self.sqlite_path), timeout=15.0) as conn:
+            conn.row_factory = sqlite3.Row
+            cursor = conn.execute("""
+                SELECT * FROM health_diary
+                WHERE elder_id = ? AND date = ?
+                ORDER BY recorded_at DESC
+            """, (elder_id, date_str))
+            return [self._row_to_health_diary(r) for r in cursor.fetchall()]
+
+    def save_health_diary(self, entry: HealthDiaryEntry) -> HealthDiaryEntry:
+        if self.using_mongo and self.mongo_db is not None:
+            self.mongo_db.health_diary.replace_one({"id": entry.id}, entry.model_dump(), upsert=True)
+
         with sqlite3.connect(str(self.sqlite_path), timeout=15.0) as conn:
             conn.execute("""
                 INSERT OR REPLACE INTO health_diary
-                (id, elder_id, date, mood_rating, sleep_quality, pain_level, notes, recorded_at)
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                (id, elder_id, date, mood_rating, sleep_quality, pain_level, notes, recorded_at,
+                 bp_systolic, bp_diastolic, blood_sugar, blood_sugar_context,
+                 water_intake_glasses, water_intake_ml, sleep_hours,
+                 activity_steps, activity_summary, meal_info,
+                 source, source_message_id, entry_hash, confidence, updated_at)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             """, (
                 entry.id, entry.elder_id, entry.date, entry.mood_rating,
-                entry.sleep_quality, entry.pain_level, entry.notes, entry.recorded_at
+                entry.sleep_quality, entry.pain_level, entry.notes, entry.recorded_at,
+                entry.bp_systolic, entry.bp_diastolic, entry.blood_sugar, entry.blood_sugar_context,
+                entry.water_intake_glasses, entry.water_intake_ml, entry.sleep_hours,
+                entry.activity_steps, entry.activity_summary, entry.meal_info,
+                entry.source, entry.source_message_id, entry.entry_hash, entry.confidence, entry.updated_at,
             ))
             conn.commit()
+        return entry
+
+    def get_missing_daily_diary_fields(self, elder_id: str, date_str: str) -> List[str]:
+        """
+        Inspects existing Health Diary records for (elder_id, date_str) and returns
+        the list of daily health domains that have not yet been recorded today.
+        """
+        entries = self.get_health_diary_for_date(elder_id, date_str)
+        has_sleep = any(e.sleep_hours is not None or bool(e.sleep_quality) for e in entries)
+        has_water = any(e.water_intake_glasses is not None or e.water_intake_ml is not None for e in entries)
+        has_meals = any(bool(e.meal_info) for e in entries)
+        has_bp = any(e.bp_systolic is not None and e.bp_diastolic is not None for e in entries)
+        has_sugar = any(e.blood_sugar is not None for e in entries)
+        has_activity = any(e.activity_steps is not None or bool(e.activity_summary) for e in entries)
+
+        missing: List[str] = []
+        if not has_sleep:
+            missing.append("sleep")
+        if not has_water:
+            missing.append("water_intake")
+        if not has_meals:
+            missing.append("meals")
+        if not has_bp:
+            missing.append("blood_pressure")
+        if not has_sugar:
+            missing.append("blood_sugar")
+        if not has_activity:
+            missing.append("physical_activity")
+        return missing
+
+    def summarize_daily_health_diary(self, elder_id: str, date_str: str) -> Dict[str, Any]:
+        """
+        Aggregates all recorded entries for `date_str` without turning missing values into 0.
+        """
+        entries = self.get_health_diary_for_date(elder_id, date_str)
+        latest_bp = next((e for e in entries if e.bp_systolic is not None and e.bp_diastolic is not None), None)
+        latest_sugar = next((e for e in entries if e.blood_sugar is not None), None)
+        latest_sleep = next((e for e in entries if e.sleep_hours is not None or e.sleep_quality), None)
+        latest_mood = next((e for e in entries if e.mood_rating is not None), None)
+        latest_pain = next((e for e in entries if e.pain_level is not None), None)
+
+        water_glasses_vals = [e.water_intake_glasses for e in entries if e.water_intake_glasses is not None]
+        water_ml_vals = [e.water_intake_ml for e in entries if e.water_intake_ml is not None]
+        step_vals = [e.activity_steps for e in entries if e.activity_steps is not None]
+        activity_notes = [e.activity_summary for e in entries if e.activity_summary]
+        meal_notes = [e.meal_info for e in entries if e.meal_info]
+        general_notes = [e.notes for e in entries if e.notes]
+
+        return {
+            "date": date_str,
+            "entry_count": len(entries),
+            "bp_systolic": latest_bp.bp_systolic if latest_bp else None,
+            "bp_diastolic": latest_bp.bp_diastolic if latest_bp else None,
+            "blood_sugar": latest_sugar.blood_sugar if latest_sugar else None,
+            "blood_sugar_context": latest_sugar.blood_sugar_context if latest_sugar else None,
+            "water_intake_glasses": round(sum(water_glasses_vals), 2) if water_glasses_vals else None,
+            "water_intake_ml": sum(water_ml_vals) if water_ml_vals else None,
+            "sleep_hours": latest_sleep.sleep_hours if latest_sleep else None,
+            "sleep_quality": latest_sleep.sleep_quality if latest_sleep else None,
+            "activity_steps": max(step_vals) if step_vals else None,
+            "activity_summary": "; ".join(dict.fromkeys(activity_notes)) if activity_notes else None,
+            "meal_info": "; ".join(dict.fromkeys(meal_notes)) if meal_notes else None,
+            "mood_rating": latest_mood.mood_rating if latest_mood else None,
+            "pain_level": latest_pain.pain_level if latest_pain else None,
+            "notes": "; ".join(dict.fromkeys(general_notes)) if general_notes else None,
+        }
+
+    def upsert_conversational_health_diary(
+        self,
+        *,
+        elder_id: str,
+        date_str: str,
+        fields: Dict[str, Any],
+        source_message_id: Optional[str] = None,
+        confidence: Optional[float] = None,
+        is_correction: bool = False,
+    ) -> tuple[Optional[HealthDiaryEntry], str]:
+        """
+        Saves validated health diary fields extracted from conversation with:
+        - message-level idempotency (`source_message_id`)
+        - semantic duplicate suppression (`entry_hash`)
+        - targeted correction support (`is_correction=True`) without zeroing other fields
+        Returns (entry, status) where status in {'created', 'corrected', 'duplicate', 'empty'}.
+        """
+        import hashlib
+        import secrets
+
+        allowed_fields = {
+            "mood_rating", "sleep_quality", "pain_level",
+            "bp_systolic", "bp_diastolic", "blood_sugar", "blood_sugar_context",
+            "water_intake_glasses", "water_intake_ml", "sleep_hours",
+            "activity_steps", "activity_summary", "meal_info", "notes",
+        }
+        clean_fields = {
+            k: v for k, v in fields.items()
+            if k in allowed_fields and v is not None and (not isinstance(v, str) or v.strip() != "")
+        }
+        if not clean_fields:
+            return None, "empty"
+
+        # 1. Message-level idempotency check
+        if source_message_id:
+            with sqlite3.connect(str(self.sqlite_path), timeout=15.0) as conn:
+                conn.row_factory = sqlite3.Row
+                existing_msg_row = conn.execute(
+                    "SELECT * FROM health_diary WHERE elder_id = ? AND source_message_id = ? LIMIT 1",
+                    (elder_id, source_message_id),
+                ).fetchone()
+                if existing_msg_row:
+                    return self._row_to_health_diary(existing_msg_row), "duplicate"
+
+        norm_payload = json.dumps({"elder_id": elder_id, "date": date_str, **clean_fields}, sort_keys=True, ensure_ascii=False)
+        entry_hash = hashlib.sha256(norm_payload.encode("utf-8")).hexdigest()[:24]
+        now_iso = datetime.now(timezone.utc).isoformat()
+
+        day_entries = self.get_health_diary_for_date(elder_id, date_str)
+
+        # 2. Correction path: update the latest entry on `date_str` that holds any of the corrected keys
+        if is_correction and day_entries:
+            target_entry = None
+            for cand in day_entries:
+                if any(getattr(cand, k, None) is not None for k in clean_fields):
+                    target_entry = cand
+                    break
+            if target_entry is None:
+                target_entry = day_entries[0]
+
+            updated_data = target_entry.model_dump()
+            updated_data.update(clean_fields)
+            updated_data["entry_hash"] = entry_hash
+            updated_data["updated_at"] = now_iso
+            if source_message_id:
+                updated_data["source_message_id"] = source_message_id
+            if confidence is not None:
+                updated_data["confidence"] = confidence
+            updated_entry = HealthDiaryEntry(**updated_data)
+            self.save_health_diary(updated_entry)
+            return updated_entry, "corrected"
+
+        # 3. Semantic duplicate prevention on same date (for non-correction entries)
+        for existing in day_entries:
+            if existing.entry_hash == entry_hash:
+                return existing, "duplicate"
+            if all(getattr(existing, k, None) == v for k, v in clean_fields.items()):
+                return existing, "duplicate"
+
+        entry = HealthDiaryEntry(
+            id=f"hd_{secrets.token_hex(6)}",
+            elder_id=elder_id,
+            date=date_str,
+            source="conversation",
+            source_message_id=source_message_id,
+            entry_hash=entry_hash,
+            confidence=confidence,
+            recorded_at=now_iso,
+            updated_at=now_iso,
+            **clean_fields,
+        )
+        self.save_health_diary(entry)
+        return entry, "created"
 
     def get_reminders(self, elder_id: str) -> List[Dict[str, Any]]:
         with sqlite3.connect(str(self.sqlite_path), timeout=15.0) as conn:
@@ -1680,8 +2007,9 @@ class CentralDatabase:
                 INSERT OR REPLACE INTO medication_reminder_history
                 (reminder_id, user_id, medication_id, medicine_name, dosage, scheduled_datetime,
                  notification_delivered_at, acknowledged_at, reminder_message, delivery_status,
-                 adherence_status, created_at, updated_at)
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                 adherence_status, scheduled_time, snooze_count, snooze_minutes, snooze_until,
+                 parent_reminder_id, medicines_json, created_at, updated_at)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             """, (
                 item.reminder_id,
                 item.user_id,
@@ -1694,6 +2022,12 @@ class CentralDatabase:
                 item.reminder_message,
                 item.delivery_status,
                 item.adherence_status,
+                item.scheduled_time,
+                item.snooze_count,
+                item.snooze_minutes,
+                item.snooze_until,
+                item.parent_reminder_id,
+                item.medicines_json,
                 item.created_at,
                 item.updated_at,
             ))
@@ -1773,12 +2107,34 @@ class CentralDatabase:
         adherence_status: str,
         ack_at: Optional[str] = None,
         notes: Optional[str] = None,
+        snooze_minutes: Optional[int] = None,
+        snooze_until: Optional[str] = None,
     ) -> Optional[MedicationReminderHistoryItem]:
-        """Updates adherence response of a reminder and records in medication logs."""
-        now_iso = ack_at or datetime.now(timezone.utc).isoformat()
+        """Updates adherence response of a reminder and records in medication logs idempotently."""
+        from datetime import timedelta
+        now_dt = datetime.now(timezone.utc)
+        now_iso = ack_at or now_dt.isoformat()
         existing = self.get_reminder_history_by_id(reminder_id)
         if not existing:
             return None
+
+        raw_val = (adherence_status or "").strip().lower()
+        normalized_status = (
+            "taken"
+            if raw_val == "taken"
+            else ("postponed" if raw_val in ("postponed", "snoozed", "remind_later") else "not_taken")
+        )
+
+        # Idempotency guard: duplicate acknowledgement for the same reminder/status must not duplicate logs
+        if existing.adherence_status in ("taken", "not_taken") and existing.adherence_status == normalized_status:
+            return existing
+
+        resolved_snooze_until = snooze_until or existing.snooze_until
+        resolved_snooze_minutes = snooze_minutes if snooze_minutes is not None else existing.snooze_minutes
+        if normalized_status == "postponed" and resolved_snooze_until is None:
+            mins = resolved_snooze_minutes if resolved_snooze_minutes and resolved_snooze_minutes > 0 else 10
+            resolved_snooze_minutes = mins
+            resolved_snooze_until = (now_dt + timedelta(minutes=mins)).isoformat()
 
         updated_item = MedicationReminderHistoryItem(
             reminder_id=existing.reminder_id,
@@ -1791,23 +2147,30 @@ class CentralDatabase:
             acknowledged_at=now_iso,
             reminder_message=existing.reminder_message,
             delivery_status=existing.delivery_status if existing.delivery_status != "pending" else "delivered",
-            adherence_status=adherence_status,
+            adherence_status=normalized_status,
+            scheduled_time=existing.scheduled_time,
+            snooze_count=existing.snooze_count,
+            snooze_minutes=resolved_snooze_minutes,
+            snooze_until=resolved_snooze_until,
+            parent_reminder_id=existing.parent_reminder_id,
+            medicines_json=existing.medicines_json,
             created_at=existing.created_at,
             updated_at=now_iso,
         )
         self.save_reminder_history(updated_item)
 
-        # Also append/record in medication_logs table for caregiver tracking
-        log_id = f"log_{existing.user_id}_{int(datetime.now(timezone.utc).timestamp()*1000)}"
+        # Deterministic log ID per reminder so duplicate acknowledgements never create duplicate rows
+        log_id = f"log_{existing.reminder_id}"
+        log_taken_status = "remind_later" if normalized_status == "postponed" else normalized_status
         med_log = MedicationLog(
             id=log_id,
             elder_id=existing.user_id,
             medicine_id=existing.medication_id,
             medicine_name=existing.medicine_name,
             scheduled_time=existing.scheduled_datetime,
-            taken_status=adherence_status,
-            taken_at=now_iso if adherence_status == "taken" else None,
-            notes=notes or f"Reminder {reminder_id} acknowledged as {adherence_status}",
+            taken_status=log_taken_status,
+            taken_at=now_iso if normalized_status == "taken" else None,
+            notes=notes or f"Reminder {reminder_id} acknowledged as {log_taken_status}",
             timestamp=now_iso,
         )
         self.save_medication_log(med_log)
@@ -1902,7 +2265,7 @@ class CentralDatabase:
                 alert_time = datetime.fromisoformat(alert.timestamp.replace("Z", "+00:00"))
                 now = datetime.now(timezone.utc)
                 diff = (now - alert_time).total_seconds()
-                if 0 <= diff <= cooldown_seconds:
+                if -5 <= diff <= cooldown_seconds:
                     return alert
             except Exception:
                 pass
@@ -1988,6 +2351,404 @@ class CentralDatabase:
             )
 
         return self.get_emergency_alert(alert_id)
+
+    # ==========================================================================
+    # REGISTERED SOS HARDWARE DEVICES (ESP32)
+    # ==========================================================================
+
+    @staticmethod
+    def _row_to_sos_device(row: sqlite3.Row) -> SosDeviceInDB:
+        d = dict(row)
+        d["is_active"] = bool(d.get("is_active", 1))
+        return SosDeviceInDB(**d)
+
+    def save_sos_device(self, device: SosDeviceInDB) -> SosDeviceInfo:
+        """Saves a registered SOS hardware device (hashed token only) to MongoDB and SQLite."""
+        if self.using_mongo and self.mongo_db is not None:
+            self.mongo_db.sos_devices.replace_one({"device_id": device.device_id}, device.model_dump(), upsert=True)
+
+        with sqlite3.connect(str(self.sqlite_path), timeout=15.0) as conn:
+            conn.execute("""
+                INSERT OR REPLACE INTO sos_devices
+                (device_id, elder_id, device_name, token_hash, token_prefix,
+                 is_active, created_by, created_at, last_used_at, revoked_at)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """, (
+                device.device_id,
+                device.elder_id,
+                device.device_name,
+                device.token_hash,
+                device.token_prefix,
+                1 if device.is_active else 0,
+                device.created_by,
+                device.created_at,
+                device.last_used_at,
+                device.revoked_at,
+            ))
+            conn.commit()
+        return SosDeviceInfo(**device.model_dump(exclude={"token_hash"}))
+
+    def get_sos_device_by_token_hash(self, token_hash: str) -> Optional[SosDeviceInDB]:
+        """Looks up a registered SOS device by SHA-256 token hash."""
+        if self.using_mongo and self.mongo_db is not None:
+            doc = self.mongo_db.sos_devices.find_one({"token_hash": token_hash})
+            if doc:
+                doc.pop("_id", None)
+                return SosDeviceInDB(**doc)
+
+        with sqlite3.connect(str(self.sqlite_path), timeout=15.0) as conn:
+            conn.row_factory = sqlite3.Row
+            row = conn.execute("SELECT * FROM sos_devices WHERE token_hash = ?", (token_hash,)).fetchone()
+            if row:
+                return self._row_to_sos_device(row)
+        return None
+
+    def get_sos_device_by_id(self, device_id: str) -> Optional[SosDeviceInfo]:
+        """Retrieves public metadata for a registered SOS device."""
+        if self.using_mongo and self.mongo_db is not None:
+            doc = self.mongo_db.sos_devices.find_one({"device_id": device_id})
+            if doc:
+                doc.pop("_id", None)
+                doc.pop("token_hash", None)
+                return SosDeviceInfo(**doc)
+
+        with sqlite3.connect(str(self.sqlite_path), timeout=15.0) as conn:
+            conn.row_factory = sqlite3.Row
+            row = conn.execute("SELECT * FROM sos_devices WHERE device_id = ?", (device_id,)).fetchone()
+            if row:
+                d = self._row_to_sos_device(row)
+                return SosDeviceInfo(**d.model_dump(exclude={"token_hash"}))
+        return None
+
+    def list_sos_devices_for_elder(self, elder_id: str) -> List[SosDeviceInfo]:
+        """Lists all registered SOS devices for a specific elder."""
+        with sqlite3.connect(str(self.sqlite_path), timeout=15.0) as conn:
+            conn.row_factory = sqlite3.Row
+            rows = conn.execute(
+                "SELECT * FROM sos_devices WHERE elder_id = ? ORDER BY created_at DESC",
+                (elder_id,),
+            ).fetchall()
+            return [
+                SosDeviceInfo(**self._row_to_sos_device(r).model_dump(exclude={"token_hash"}))
+                for r in rows
+            ]
+
+    def touch_sos_device_last_used(self, device_id: str) -> None:
+        """Updates last_used_at timestamp when a registered device triggers SOS."""
+        now_iso = datetime.now(timezone.utc).isoformat()
+        with sqlite3.connect(str(self.sqlite_path), timeout=15.0) as conn:
+            conn.execute(
+                "UPDATE sos_devices SET last_used_at = ? WHERE device_id = ?",
+                (now_iso, device_id),
+            )
+            conn.commit()
+        if self.using_mongo and self.mongo_db is not None:
+            self.mongo_db.sos_devices.update_one(
+                {"device_id": device_id},
+                {"$set": {"last_used_at": now_iso}},
+            )
+
+    def revoke_sos_device(self, device_id: str) -> Optional[SosDeviceInfo]:
+        """Revokes a registered SOS device so its token can no longer trigger alerts."""
+        now_iso = datetime.now(timezone.utc).isoformat()
+        with sqlite3.connect(str(self.sqlite_path), timeout=15.0) as conn:
+            conn.execute(
+                "UPDATE sos_devices SET is_active = 0, revoked_at = ? WHERE device_id = ?",
+                (now_iso, device_id),
+            )
+            conn.commit()
+        if self.using_mongo and self.mongo_db is not None:
+            self.mongo_db.sos_devices.update_one(
+                {"device_id": device_id},
+                {"$set": {"is_active": False, "revoked_at": now_iso}},
+            )
+        return self.get_sos_device_by_id(device_id)
+
+    # ==========================================================================
+    # PROACTIVE CARE CHECK-INS & PATTERN QUERY HELPERS
+    # ==========================================================================
+
+    def list_active_elders(self) -> List[ElderProfile]:
+        """Lists all active elders registered in the database."""
+        with sqlite3.connect(str(self.sqlite_path), timeout=15.0) as conn:
+            conn.row_factory = sqlite3.Row
+            rows = conn.execute("SELECT * FROM elders WHERE is_active = 1").fetchall()
+            res: List[ElderProfile] = []
+            for r in rows:
+                d = dict(r)
+                d.pop("hashed_password", None)
+                d["is_active"] = bool(d["is_active"])
+                res.append(ElderProfile(**d))
+            return res
+
+    def get_user_initiated_sessions_since(
+        self,
+        elder_id: str,
+        cutoff_dt: datetime,
+        end_dt: Optional[datetime] = None,
+    ) -> List[InteractionSession]:
+        """
+        Returns elder-initiated interaction_sessions since cutoff_dt,
+        strictly excluding system-initiated check-ins and medication reminders.
+        """
+        with sqlite3.connect(str(self.sqlite_path), timeout=15.0) as conn:
+            conn.row_factory = sqlite3.Row
+            rows = conn.execute("""
+                SELECT * FROM interaction_sessions
+                WHERE elder_id = ?
+                  AND LOWER(interaction_type) = 'user_initiated'
+                  AND LOWER(COALESCE(interaction_source, 'unknown')) NOT IN ('proactive_reminder', 'proactive_checkin')
+                ORDER BY start_time ASC
+            """, (elder_id,)).fetchall()
+
+        cutoff_utc = cutoff_dt.astimezone(timezone.utc)
+        end_utc = end_dt.astimezone(timezone.utc) if end_dt else None
+        results: List[InteractionSession] = []
+        for r in rows:
+            sess = InteractionSession(**dict(r))
+            st = self._parse_iso_dt(sess.start_time)
+            if not st:
+                continue
+            if st < cutoff_utc:
+                continue
+            if end_utc is not None and st > end_utc:
+                continue
+            results.append(sess)
+        return results
+
+    def has_elder_interacted_in_window(
+        self,
+        elder_id: str,
+        window_start: datetime,
+        window_end: datetime,
+    ) -> bool:
+        """
+        Checks whether the elder initiated a session or sent a user message
+        within [window_start, window_end].
+        """
+        w_start = window_start.astimezone(timezone.utc)
+        w_end = window_end.astimezone(timezone.utc)
+
+        sessions = self.get_user_initiated_sessions_since(elder_id, w_start, w_end)
+        if sessions:
+            return True
+
+        with sqlite3.connect(str(self.sqlite_path), timeout=15.0) as conn:
+            conn.row_factory = sqlite3.Row
+            rows = conn.execute("""
+                SELECT m.timestamp, m.metadata_json, s.interaction_type, s.interaction_source
+                FROM chat_messages m
+                LEFT JOIN interaction_sessions s
+                  ON s.elder_id = m.elder_id AND s.session_id = m.session_id
+                WHERE m.elder_id = ? AND LOWER(m.role) = 'user'
+                ORDER BY m.timestamp DESC
+                LIMIT 100
+            """, (elder_id,)).fetchall()
+
+        for r in rows:
+            ts = self._parse_iso_dt(r["timestamp"])
+            if not ts or ts < w_start or ts > w_end:
+                continue
+            itype = (r["interaction_type"] or "").strip().lower()
+            isrc = (r["interaction_source"] or "").strip().lower()
+            if itype == "system_initiated" or isrc in ("proactive_reminder", "proactive_checkin"):
+                continue
+            return True
+        return False
+
+    def get_recent_active_session(
+        self,
+        elder_id: str,
+        now_dt: Optional[datetime] = None,
+        active_ttl_minutes: int = 60,
+    ) -> Optional[InteractionSession]:
+        """Returns the most recent active session if it was updated within active_ttl_minutes."""
+        now_utc = (now_dt or datetime.now(timezone.utc)).astimezone(timezone.utc)
+        with sqlite3.connect(str(self.sqlite_path), timeout=15.0) as conn:
+            conn.row_factory = sqlite3.Row
+            rows = conn.execute("""
+                SELECT * FROM interaction_sessions
+                WHERE elder_id = ? AND status = 'active'
+                ORDER BY updated_at DESC
+                LIMIT 5
+            """, (elder_id,)).fetchall()
+
+        for r in rows:
+            sess = InteractionSession(**dict(r))
+            ref_dt = self._parse_iso_dt(sess.updated_at) or self._parse_iso_dt(sess.start_time)
+            if not ref_dt:
+                continue
+            age_secs = (now_utc - ref_dt).total_seconds()
+            if -60 <= age_secs <= active_ttl_minutes * 60:
+                return sess
+        return None
+
+    def get_session_messages(
+        self,
+        elder_id: str,
+        session_id: str,
+        limit: int = 30,
+    ) -> List[ChatMessageRecord]:
+        """Retrieves chronological chat messages for a specific (elder_id, session_id)."""
+        with sqlite3.connect(str(self.sqlite_path), timeout=15.0) as conn:
+            conn.row_factory = sqlite3.Row
+            rows = conn.execute("""
+                SELECT * FROM chat_messages
+                WHERE elder_id = ? AND session_id = ?
+                ORDER BY timestamp ASC
+                LIMIT ?
+            """, (elder_id, session_id, limit)).fetchall()
+            results: List[ChatMessageRecord] = []
+            for r in rows:
+                d = dict(r)
+                d["metadata"] = json.loads(d.pop("metadata_json", None) or "{}")
+                results.append(ChatMessageRecord(**d))
+            return results
+
+    @staticmethod
+    def _row_to_care_checkin(r: sqlite3.Row) -> CareCheckinRecord:
+        d = dict(r)
+        d["delivered_to_client"] = bool(d.get("delivered_to_client", 0))
+        return CareCheckinRecord(**d)
+
+    def create_care_checkin_atomic(self, record: CareCheckinRecord) -> Optional[CareCheckinRecord]:
+        """
+        Atomically inserts a proactive check-in record only if:
+        - no record exists with the same period_key
+        - no unanswered ('awaiting_response') check-in exists for this elder
+        Returns the created record, or None if suppressed by duplicate/unanswered guard.
+        """
+        now_iso = record.initiated_at or datetime.now(timezone.utc).isoformat()
+        with sqlite3.connect(str(self.sqlite_path), timeout=15.0) as conn:
+            conn.row_factory = sqlite3.Row
+            conn.execute("BEGIN IMMEDIATE")
+
+            if record.period_key:
+                dup = conn.execute(
+                    "SELECT id FROM care_checkins WHERE period_key = ?",
+                    (record.period_key,),
+                ).fetchone()
+                if dup:
+                    conn.rollback()
+                    return None
+
+            unanswered = conn.execute(
+                "SELECT id FROM care_checkins WHERE elder_id = ? AND status = 'awaiting_response'",
+                (record.elder_id,),
+            ).fetchone()
+            if unanswered:
+                conn.rollback()
+                return None
+
+            conn.execute("""
+                INSERT INTO care_checkins (
+                    id, elder_id, session_id, checkin_type, period_key, slot_index,
+                    prompt_text, audio_url, elder_response, status, scheduled_for,
+                    initiated_at, delivered_to_client, exchange_count, completed_at
+                )
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """, (
+                record.id,
+                record.elder_id,
+                record.session_id,
+                record.checkin_type,
+                record.period_key,
+                record.slot_index,
+                record.prompt_text,
+                record.audio_url,
+                record.elder_response,
+                record.status,
+                record.scheduled_for,
+                now_iso,
+                1 if record.delivered_to_client else 0,
+                record.exchange_count,
+                record.completed_at,
+            ))
+            conn.commit()
+            row = conn.execute("SELECT * FROM care_checkins WHERE id = ?", (record.id,)).fetchone()
+            created = self._row_to_care_checkin(row) if row else None
+
+        if created and self.using_mongo and self.mongo_db is not None:
+            self.mongo_db.care_checkins.replace_one({"id": created.id}, created.model_dump(), upsert=True)
+        return created
+
+    def get_care_checkins(self, elder_id: str, limit: int = 20) -> List[CareCheckinRecord]:
+        """Lists proactive check-ins for an elder ordered by most recent initiated_at."""
+        with sqlite3.connect(str(self.sqlite_path), timeout=15.0) as conn:
+            conn.row_factory = sqlite3.Row
+            rows = conn.execute("""
+                SELECT * FROM care_checkins
+                WHERE elder_id = ?
+                ORDER BY initiated_at DESC
+                LIMIT ?
+            """, (elder_id, limit)).fetchall()
+            return [self._row_to_care_checkin(r) for r in rows]
+
+    def get_unanswered_care_checkin(self, elder_id: str) -> Optional[CareCheckinRecord]:
+        """Returns the elder's active unanswered proactive check-in if any."""
+        with sqlite3.connect(str(self.sqlite_path), timeout=15.0) as conn:
+            conn.row_factory = sqlite3.Row
+            row = conn.execute("""
+                SELECT * FROM care_checkins
+                WHERE elder_id = ? AND status = 'awaiting_response'
+                ORDER BY initiated_at DESC
+                LIMIT 1
+            """, (elder_id,)).fetchone()
+            return self._row_to_care_checkin(row) if row else None
+
+    def get_pending_delivery_care_checkins(self, elder_id: str) -> List[CareCheckinRecord]:
+        """Returns proactive check-ins not yet acknowledged as delivered to client."""
+        with sqlite3.connect(str(self.sqlite_path), timeout=15.0) as conn:
+            conn.row_factory = sqlite3.Row
+            rows = conn.execute("""
+                SELECT * FROM care_checkins
+                WHERE elder_id = ? AND delivered_to_client = 0 AND status IN ('awaiting_response', 'pending')
+                ORDER BY initiated_at ASC
+            """, (elder_id,)).fetchall()
+            return [self._row_to_care_checkin(r) for r in rows]
+
+    def update_care_checkin(
+        self,
+        checkin_id: str,
+        status: Optional[str] = None,
+        elder_response: Optional[str] = None,
+        completed_at: Optional[str] = None,
+        delivered_to_client: Optional[bool] = None,
+        exchange_count: Optional[int] = None,
+    ) -> Optional[CareCheckinRecord]:
+        """Updates mutable fields of a care_checkins record."""
+        updates = []
+        params: List[Any] = []
+        if status is not None:
+            updates.append("status = ?")
+            params.append(status)
+        if elder_response is not None:
+            updates.append("elder_response = ?")
+            params.append(elder_response)
+        if completed_at is not None:
+            updates.append("completed_at = ?")
+            params.append(completed_at)
+        if delivered_to_client is not None:
+            updates.append("delivered_to_client = ?")
+            params.append(1 if delivered_to_client else 0)
+        if exchange_count is not None:
+            updates.append("exchange_count = ?")
+            params.append(exchange_count)
+
+        if not updates:
+            return None
+
+        params.append(checkin_id)
+        with sqlite3.connect(str(self.sqlite_path), timeout=15.0) as conn:
+            conn.row_factory = sqlite3.Row
+            conn.execute(f"UPDATE care_checkins SET {', '.join(updates)} WHERE id = ?", tuple(params))
+            conn.commit()
+            row = conn.execute("SELECT * FROM care_checkins WHERE id = ?", (checkin_id,)).fetchone()
+            updated = self._row_to_care_checkin(row) if row else None
+
+        if updated and self.using_mongo and self.mongo_db is not None:
+            self.mongo_db.care_checkins.replace_one({"id": updated.id}, updated.model_dump(), upsert=True)
+        return updated
 
 
 _global_central_db: Optional[CentralDatabase] = None

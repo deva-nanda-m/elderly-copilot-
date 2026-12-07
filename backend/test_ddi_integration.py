@@ -443,6 +443,61 @@ class TestDDIServiceAndChatIntegration(unittest.TestCase):
             h2 = hashlib.sha256(backup_path.read_bytes()).hexdigest()
             self.assertEqual(h1, h2)
 
+    def test_11_current_medicines_pairwise_conflict_and_malayalam_list_queries(self):
+        """Test 11: Natural Malayalam list query and pairwise conflict check among current medicines."""
+        self.assertEqual(
+            detect_medicine_intent("ഞാൻ എന്തൊക്കെ മരുന്നാണ് കഴിക്കേണ്ടത് എന്ന് ഒന്ന്"),
+            "INTENT_LIST",
+        )
+        self.assertEqual(
+            detect_medicine_intent("ഞാൻ കഴിക്കുന്ന മരുന്നുകൾ തമ്മിൽ എന്തെങ്കിലും കോൺഫ്ലക്റ്റ് ഉണ്ടോ"),
+            "INTENT_INTERACTION",
+        )
+
+        # Pairwise check on elder_multi_meds_id (Amlodipine, Atorvastatin, Metformin)
+        with patch.object(app_main.client.models, "generate_content", side_effect=RuntimeError("offline")):
+            with patch.object(app_main, "_generate_tts_audio", new=AsyncMock(return_value=b"ID3_FAKE_MP3")):
+                r_list = self.client.post(
+                    "/chat",
+                    headers={"Authorization": f"Bearer {self.tokens[self.elder_multi_meds_id]}"},
+                    json={
+                        "message": "ഞാൻ എന്തൊക്കെ മരുന്നാണ് കഴിക്കേണ്ടത് എന്ന് ഒന്ന്",
+                        "elder_id": self.elder_multi_meds_id,
+                        "session_id": "ddi_t11_list",
+                    },
+                )
+                self.assertEqual(r_list.status_code, 200, r_list.text)
+                self.assertIn("Amlodipine", r_list.json()["response"])
+                self.assertIn("Metformin", r_list.json()["response"])
+
+                r_pair = self.client.post(
+                    "/chat",
+                    headers={"Authorization": f"Bearer {self.tokens[self.elder_multi_meds_id]}"},
+                    json={
+                        "message": "ഞാൻ കഴിക്കുന്ന മരുന്നുകൾ തമ്മിൽ എന്തെങ്കിലും കോൺഫ്ലക്റ്റ് ഉണ്ടോ",
+                        "elder_id": self.elder_multi_meds_id,
+                        "session_id": "ddi_t11_pair",
+                    },
+                )
+                self.assertEqual(r_pair.status_code, 200, r_pair.text)
+                pair_reply = r_pair.json()["response"]
+                self.assertIn("Amlodipine", pair_reply)
+                self.assertIn("Metformin", pair_reply)
+                self.assertIn("ഡോക്ട", pair_reply)
+
+                # Pairwise check on elder_multi_int_id (Ibuprofen + Ecosprin/Aspirin -> known interaction!)
+                r_int_pair = self.client.post(
+                    "/chat",
+                    headers={"Authorization": f"Bearer {self.tokens[self.elder_multi_int_id]}"},
+                    json={
+                        "message": "ഞാൻ കഴിക്കുന്ന മരുന്നുകൾ തമ്മിൽ എന്തെങ്കിലും കോൺഫ്ലക്റ്റ് ഉണ്ടോ",
+                        "elder_id": self.elder_multi_int_id,
+                        "session_id": "ddi_t11_int_pair",
+                    },
+                )
+                self.assertEqual(r_int_pair.status_code, 200, r_int_pair.text)
+                self.assertIn("ഇടപെട", r_int_pair.json()["response"])
+
 
 if __name__ == "__main__":
     unittest.main()
